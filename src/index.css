@@ -1,0 +1,141 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: #101418;
+    color: #F4F5F0;
+  }
+
+  body {
+    margin: 0;
+    padding: 0;
+    min-height: 100vh;
+    background-color: #101418;
+    color: #F4F5F0;
+    overflow-x: hidden;
+  }
+
+  /* Global dark console scrollbar */
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #101418;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #28313B;
+    border-radius: 4px;
+    border: 2px solid #101418;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #C7F36B;
+  }
+}
+
+/* Dedicated bounded scrollbars for tables, bid history, and modals */
+.custom-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: #374351 #181E24;
+}
+
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+  display: block !important;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: #181E24;
+  border-radius: 4px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: #374351;
+  border-radius: 4px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: #C7F36B;
+}
+
+/* Subtle, polished animations */
+@keyframes pageFadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalBackdropFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modalPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-page-fade {
+  animation: pageFadeIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-modal-backdrop {
+  animation: modalBackdropFade 150ms ease-out forwards;
+}
+
+.animate-modal-pop {
+  animation: modalPopIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Subtle Lime Accent Glow & Backlighting */
+.hover-lime-glow {
+  transition: all 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.hover-lime-glow:hover {
+  box-shadow: 0 0 16px rgba(199, 243, 107, 0.12);
+  border-color: rgba(199, 243, 107, 0.4);
+}
+
+.hover-card-elevate {
+  transition: transform 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+}
+
+.hover-card-elevate:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35), 0 0 12px rgba(199, 243, 107, 0.08);
+}
+
+/* Accessibility: Respect Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

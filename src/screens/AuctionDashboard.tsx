@@ -1,0 +1,308 @@
+import React from 'react';
+import { Link } from 'react-router-dom';
+import { useAuction } from '../context/AuctionContext';
+
+export const AuctionDashboard: React.FC = () => {
+  const { state } = useAuction();
+
+  const soldCount = state.history.filter((h) => h.outcome === 'sold').length;
+  const unsoldCount = state.players.filter((p) => p.status === 'unsold').length;
+  const awaitingCount = state.players.filter((p) => p.status === 'available').length;
+  const totalPoolA = 36;
+  const poolASold = 23;
+  const poolAPercent = Math.round((poolASold / totalPoolA) * 100);
+
+  // Recent completed sales from history (only sold lots)
+  const recentSales = state.history.filter((h) => h.outcome === 'sold').slice(0, 5);
+
+  return (
+    <main className="w-full pt-16 flex-1 bg-surface animate-page-fade">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 flex flex-col gap-8">
+        {/* 2. CLEAN TITLE & STATUS */}
+        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-2 border-b border-surface-border">
+          <div>
+            <h1 className="font-headline text-4xl sm:text-5xl font-extrabold uppercase tracking-tight text-primary leading-none">
+              Auction Dashboard
+            </h1>
+            <p className="font-body text-base text-on-surface-muted mt-2 flex items-center gap-2">
+              <span className="inline-block w-2.5 h-2.5 rounded-full bg-accent animate-pulse"></span>
+              <span>Live Demonstration Mode • Official Roster Pending Finalization</span>
+            </p>
+          </div>
+          <Link
+            to="/live"
+            className="inline-flex items-center gap-2 bg-accent hover:bg-accent-hover text-accent-text px-5 py-2.5 rounded-md font-label-caps text-lg font-bold uppercase tracking-wider transition-all duration-150 shadow-md hover:shadow-[0_0_16px_rgba(199,243,107,0.35)] active:scale-95"
+          >
+            <span>Enter Live Auction</span>
+            <span className="material-symbols-outlined text-[20px]">arrow_forward</span>
+          </Link>
+        </div>
+
+        {/* 3. CORE SUMMARY FIGURES (3 Clean Stats Cards Only) */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
+          {/* Players Sold */}
+          <div className="bg-surface-card rounded-xl p-6 border border-surface-border shadow-sm flex flex-col justify-between hover-card-elevate transition-all duration-150">
+            <span className="font-label-caps text-base uppercase tracking-wider text-on-surface-muted font-bold">
+              Players Sold
+            </span>
+            <div className="mt-4 flex items-baseline justify-between">
+              <span className="font-headline text-5xl font-extrabold text-primary">
+                {String(soldCount).padStart(2, '0')}
+              </span>
+              <span className="font-mono text-xs px-2.5 py-1 rounded bg-accent/15 text-accent font-semibold uppercase">
+                34% Completed
+              </span>
+            </div>
+          </div>
+
+          {/* Awaiting Auction */}
+          <div className="bg-surface-card rounded-xl p-6 border border-surface-border shadow-sm flex flex-col justify-between hover-card-elevate transition-all duration-150">
+            <span className="font-label-caps text-base uppercase tracking-wider text-on-surface-muted font-bold">
+              Awaiting Auction
+            </span>
+            <div className="mt-4 flex items-baseline justify-between">
+              <span className="font-headline text-5xl font-extrabold text-primary">
+                {String(awaitingCount || 42).padStart(2, '0')}
+              </span>
+              <span className="font-mono text-xs text-on-surface-muted">Lots In Queue</span>
+            </div>
+          </div>
+
+          {/* Currently Unsold */}
+          <div className="bg-surface-card rounded-xl p-6 border border-surface-border shadow-sm flex flex-col justify-between hover-card-elevate transition-all duration-150">
+            <span className="font-label-caps text-base uppercase tracking-wider text-on-surface-muted font-bold">
+              Currently Unsold
+            </span>
+            <div className="mt-4 flex items-baseline justify-between">
+              <span className="font-headline text-5xl font-extrabold text-error-subtle">
+                {String(unsoldCount || 3).padStart(2, '0')}
+              </span>
+              <span className="font-mono text-xs px-2.5 py-1 rounded bg-error-bg text-error-subtle font-semibold uppercase">
+                Queued For Re-entry
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 4. TOURNAMENT POOL PROGRESS */}
+        <div className="bg-surface-card rounded-xl p-6 border border-surface-border shadow-sm flex flex-col gap-5">
+          <h2 className="font-headline text-2xl font-bold uppercase tracking-tight text-primary">
+            Tournament Pool Progress
+          </h2>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Pool A */}
+            <div className="bg-surface-subtle p-5 rounded-lg border border-surface-border flex flex-col justify-between">
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="font-label-caps text-base uppercase font-bold text-accent">
+                    Pool A
+                  </span>
+                  <span className="px-2 py-0.5 rounded text-xs font-mono bg-accent/15 text-accent font-bold uppercase">
+                    Active
+                  </span>
+                </div>
+                <h3 className="font-headline text-xl font-bold text-primary uppercase mt-1">
+                  Experienced Squad
+                </h3>
+                <p className="font-body text-sm text-on-surface-muted mt-1">
+                  {poolASold} of {totalPoolA} Auctioned
+                </p>
+              </div>
+              <div className="mt-4">
+                <div className="w-full bg-surface-border h-2 rounded-full overflow-hidden">
+                  <div
+                    className="bg-accent h-full rounded-full transition-all"
+                    style={{ width: `${poolAPercent}%` }}
+                  ></div>
+                </div>
+                <div className="flex justify-between font-mono text-xs text-on-surface-muted mt-2">
+                  <span>{poolASold} Auctioned</span>
+                  <span>{totalPoolA - poolASold} Remaining</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Pool B */}
+            <div className="bg-surface-subtle p-5 rounded-lg border border-surface-border flex flex-col justify-between opacity-85">
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="font-label-caps text-base uppercase font-bold text-on-surface-muted">
+                    Pool B
+                  </span>
+                  <span className="px-2 py-0.5 rounded text-xs font-mono bg-surface-border text-on-surface-muted font-bold uppercase">
+                    Upcoming
+                  </span>
+                </div>
+                <h3 className="font-headline text-xl font-bold text-primary uppercase mt-1">
+                  Eligible Prospects
+                </h3>
+                <p className="font-body text-sm text-on-surface-muted mt-1">
+                  32 Players Registered
+                </p>
+              </div>
+              <div className="mt-4">
+                <div className="w-full bg-surface-border h-2 rounded-full overflow-hidden">
+                  <div className="bg-accent h-full rounded-full" style={{ width: '0%' }}></div>
+                </div>
+                <div className="flex justify-between font-mono text-xs text-on-surface-muted mt-2">
+                  <span>0 Auctioned</span>
+                  <span>32 Upcoming</span>
+                </div>
+              </div>
+            </div>
+
+            {/* Final Unsold Round */}
+            <div className="bg-surface-subtle p-5 rounded-lg border border-surface-border flex flex-col justify-between opacity-85">
+              <div>
+                <div className="flex items-center justify-between">
+                  <span className="font-label-caps text-base uppercase font-bold text-error-subtle">
+                    Final Round
+                  </span>
+                  <span className="px-2 py-0.5 rounded text-xs font-mono bg-surface-border text-on-surface-muted font-bold uppercase">
+                    Queued
+                  </span>
+                </div>
+                <h3 className="font-headline text-xl font-bold text-primary uppercase mt-1">
+                  Final Unsold Round
+                </h3>
+                <p className="font-body text-sm text-on-surface-muted mt-1">
+                  {unsoldCount || 3} Unsold Players
+                </p>
+              </div>
+              <div className="mt-4">
+                <div className="w-full bg-surface-border h-2 rounded-full overflow-hidden">
+                  <div className="bg-error-subtle h-full rounded-full" style={{ width: '10%' }}></div>
+                </div>
+                <div className="flex justify-between font-mono text-xs text-on-surface-muted mt-2">
+                  <span>Awaiting Pool B Completion</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 5. TEAM BUDGETS OVERVIEW */}
+        <div className="bg-surface-card rounded-xl p-6 border border-surface-border shadow-sm flex flex-col gap-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <h2 className="font-headline text-2xl font-bold uppercase tracking-tight text-primary">
+                Team Budgets Overview
+              </h2>
+              <p className="font-body text-sm text-on-surface-muted flex items-center gap-2">
+                <span className="inline-block w-2.5 h-2.5 rounded-full bg-accent animate-pulse"></span>
+                <span>Live Demonstration Mode • Official Roster Pending Finalization</span>
+              </p>
+            </div>
+            <div className="flex items-center gap-4 font-mono text-xs text-on-surface-muted">
+              <span className="flex items-center gap-1.5">
+                <span className="w-3 h-3 bg-accent rounded-sm"></span> Spent
+              </span>
+              <span className="flex items-center gap-1.5">
+                <span className="w-3 h-3 bg-surface-border rounded-sm"></span> Remaining
+              </span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
+            {state.teams.map((team) => {
+              const spentPercent = Math.min(
+                100,
+                Math.round((team.spentPurse / team.initialPurse) * 100)
+              );
+              return (
+                <div
+                  key={team.id}
+                  className="bg-surface-subtle p-5 rounded-lg border border-surface-border flex flex-col justify-between gap-4 hover-card-elevate transition-all duration-150"
+                >
+                  <div>
+                    <div className="flex items-start justify-between">
+                      <div>
+                        <h3 className="font-headline text-xl font-bold text-primary uppercase leading-tight">
+                          {team.name}
+                        </h3>
+                        <span className="font-mono text-xs text-on-surface-muted">
+                          Starting: ₹{team.initialPurse.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                      <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-surface-border text-primary">
+                        {team.squadCount} Players
+                      </span>
+                    </div>
+                    <div className="mt-4 space-y-1">
+                      <div className="flex justify-between text-sm">
+                        <span className="text-on-surface-muted">Spent:</span>
+                        <span className="font-mono font-medium text-primary">
+                          ₹{team.spentPurse.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-sm">
+                        <span className="text-on-surface-muted">Remaining:</span>
+                        <span className="font-mono font-bold text-accent">
+                          ₹{team.remainingPurse.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                  <div>
+                    <div className="w-full bg-surface-border h-2 rounded-full overflow-hidden">
+                      <div
+                        className="bg-accent h-full rounded-full transition-all"
+                        style={{ width: `${spentPercent}%` }}
+                      ></div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* 6. RECENT COMPLETED SALES */}
+        <div className="bg-surface-card rounded-xl p-6 border border-surface-border shadow-sm flex flex-col gap-4">
+          <div className="flex items-center justify-between">
+            <h2 className="font-headline text-2xl font-bold uppercase tracking-tight text-primary">
+              Recent Completed Sales
+            </h2>
+            <span className="font-mono text-xs text-on-surface-muted">
+              Demonstration Lots • Pre-Tournament
+            </span>
+          </div>
+          <div className="overflow-x-auto custom-scrollbar">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-surface-border text-on-surface-muted font-mono text-xs uppercase">
+                  <th className="py-3 px-4 font-semibold">Lot #</th>
+                  <th className="py-3 px-4 font-semibold">Player Name</th>
+                  <th className="py-3 px-4 font-semibold">Pool</th>
+                  <th className="py-3 px-4 font-semibold">Winning Team</th>
+                  <th className="py-3 px-4 font-semibold text-right">Final Price</th>
+                  <th className="py-3 px-4 font-semibold text-right">Time</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-surface-border font-body text-sm">
+                {recentSales.map((sale) => (
+                  <tr key={sale.id} className="hover:bg-surface-subtle/60 transition-colors">
+                    <td className="py-3.5 px-4 font-mono font-bold text-accent">
+                      #{String(sale.lotNumber).padStart(3, '0')}
+                    </td>
+                    <td className="py-3.5 px-4 font-semibold text-primary">{sale.playerName}</td>
+                    <td className="py-3.5 px-4 font-mono text-xs text-on-surface-muted">
+                      {sale.pool}
+                    </td>
+                    <td className="py-3.5 px-4 text-on-surface">{sale.winningTeam}</td>
+                    <td className="py-3.5 px-4 text-right font-mono font-bold text-accent">
+                      ₹{sale.finalPrice?.toLocaleString('en-IN')}
+                    </td>
+                    <td className="py-3.5 px-4 text-right font-mono text-xs text-on-surface-muted">
+                      {sale.time}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+};
