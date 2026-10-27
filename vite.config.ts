@@ -7,6 +7,7 @@ export default defineConfig({
   resolve: {
     preserveSymlinks: true,
   },
+  envPrefix: ['VITE_', 'SUPABASE_', 'PUBLISHABLE_'],
   server: {
     port: 5173,
     host: true,
