@@ -1,0 +1,399 @@
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import {
+  handleGetActiveSession,
+  handleStartSession,
+  handlePauseSession,
+  handleResumeSession,
+  handleTransitionStage,
+  handleGetSetupSettings,
+  handleUpdateSetupSettings,
+} from './routes/sessionRoutes.ts';
+import {
+  handleGetTeamPurseBalances,
+  handleGetSquadMembers,
+  handleGetTeams,
+  handleUpdateTeam,
+} from './routes/teamRoutes.ts';
+import {
+  handleDrawNextPlayer,
+  handleGetActiveLot,
+  handleGetLotHistory,
+  handleMarkLotSold,
+  handleMarkLotUnsold,
+  handleRecordBid,
+} from './routes/lotRoutes.ts';
+import {
+  handleGetPlayers,
+  handleCreatePlayer,
+  handleUpdatePlayer,
+  handleDeletePlayer,
+} from './routes/playerRoutes.ts';
+import {
+  handleGetPoolConfigurations,
+  handleUpdatePoolConfigurations,
+} from './routes/poolRoutes.ts';
+
+function parseBody(req: IncomingMessage): Promise<any> {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk.toString();
+      // Safeguard against payload flooding (> 1MB)
+      if (body.length > 1e6) {
+        req.destroy();
+        reject(new Error('Payload too large'));
+      }
+    });
+    req.on('end', () => {
+      if (!body.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(body));
+      } catch (err) {
+        reject(new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+const DEFAULT_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173'];
+
+function getAllowedCorsOrigins(): string[] {
+  const raw = process.env.CORS_ALLOWED_ORIGINS;
+  if (!raw || !raw.trim()) {
+    return DEFAULT_ALLOWED_ORIGINS;
+  }
+  const parsed = raw
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+  return parsed.length > 0 ? parsed : DEFAULT_ALLOWED_ORIGINS;
+}
+
+function buildCorsHeaders(origin?: string): Record<string, string> {
+  const headers: Record<string, string> = {
+    Vary: 'Origin',
+    'Access-Control-Allow-Methods': 'GET, POST, PATCH, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  };
+
+  if (origin && getAllowedCorsOrigins().includes(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  }
+
+  return headers;
+}
+
+function sendResponse(
+  res: ServerResponse,
+  statusCode: number,
+  data: any,
+  origin?: string,
+  headers: Record<string, string> = {}
+) {
+  const payload = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+    ...buildCorsHeaders(origin),
+    ...headers,
+  });
+  res.end(payload);
+}
+
+/**
+ * Core dispatch function for all /api/* requests.
+ */
+export async function handleApiRequest(
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> {
+  const host = req.headers.host || 'localhost';
+  const reqUrl = new URL(req.url || '/', `http://${host}`);
+  const pathname = reqUrl.pathname.replace(/\/+$/, '') || '/';
+  const method = (req.method || 'GET').toUpperCase();
+  const authHeader = req.headers.authorization;
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+  const reply = (statusCode: number, data: any) => sendResponse(res, statusCode, data, origin);
+
+  // Log API request for debugging and tracing
+  console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
+
+  // 1. Handle CORS Preflight OPTIONS requests
+  if (method === 'OPTIONS') {
+    res.writeHead(204, {
+      ...buildCorsHeaders(origin),
+      'Access-Control-Max-Age': '86400',
+    });
+    res.end();
+    return;
+  }
+
+  try {
+    // 2. Health check route
+    if (pathname === '/api/health' && method === 'GET') {
+      reply(200, {
+        status: 'healthy',
+        timestamp: new Date().toISOString(),
+        service: 'OSL Auction Engine Backend API',
+      });
+      return;
+    }
+
+    // 3. Active Session route: GET /api/sessions/active or /api/auction/active-session
+    if (
+      (pathname === '/api/sessions/active' || pathname === '/api/auction/active-session') &&
+      method === 'GET'
+    ) {
+      const result = await handleGetActiveSession();
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 4. Team Balances route: GET /api/teams/balances
+    if (pathname === '/api/teams/balances' && method === 'GET') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleGetTeamPurseBalances(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 5. Squad Members route: GET /api/teams/squads
+    if (pathname === '/api/teams/squads' && method === 'GET') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const teamId = reqUrl.searchParams.get('teamId');
+      const result = await handleGetSquadMembers(sessionId, teamId);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 6. Teams List route: GET /api/teams
+    if (pathname === '/api/teams' && method === 'GET') {
+      const result = await handleGetTeams();
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 7. Active Lot route: GET /api/lots/active
+    if (pathname === '/api/lots/active' && method === 'GET') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleGetActiveLot(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 8. Draw Next Player route: POST /api/lots/draw (Admin Protected)
+    if (pathname === '/api/lots/draw' && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const sessionId = body?.sessionId || reqUrl.searchParams.get('sessionId');
+      const result = await handleDrawNextPlayer(sessionId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 9. Mark Lot Sold route: POST /api/lots/:id/sold (Admin Protected)
+    const soldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/sold$/);
+    if (soldLotMatch && method === 'POST') {
+      const lotId = soldLotMatch[1];
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleMarkLotSold(lotId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 10. Mark Lot Unsold route: POST /api/lots/:id/unsold (Admin Protected)
+    const unsoldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/unsold$/);
+    if (unsoldLotMatch && method === 'POST') {
+      const lotId = unsoldLotMatch[1];
+      const result = await handleMarkLotUnsold(lotId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 11. Record Bid route: POST /api/lots/:id/bid (Admin Protected)
+    const bidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/bid$/);
+    if (bidLotMatch && method === 'POST') {
+      const lotId = bidLotMatch[1];
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleRecordBid(lotId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 12. Team Update route: PATCH /api/teams/:id
+    const patchTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)$/);
+    if (patchTeamMatch && method === 'PATCH') {
+      const teamId = patchTeamMatch[1];
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUpdateTeam(teamId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 13. Lot History & Unsold Queue route: GET /api/lots/history?sessionId=<UUID>
+    if (pathname === '/api/lots/history' && method === 'GET') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleGetLotHistory(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 14. Players Catalog routes: GET /api/players, POST /api/players, PATCH/DELETE /api/players/:id
+    if (pathname === '/api/players' && method === 'GET') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleGetPlayers(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/players' && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleCreatePlayer(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    const playerMatch = pathname.match(/^\/api\/players\/([0-9a-fA-F-]+)$/);
+    if (playerMatch && method === 'PATCH') {
+      const playerId = playerMatch[1];
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUpdatePlayer(playerId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (playerMatch && method === 'DELETE') {
+      const playerId = playerMatch[1];
+      const result = await handleDeletePlayer(playerId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 15. Pool Configurations routes: GET /api/pool-configurations, PUT /api/pool-configurations
+    if (pathname === '/api/pool-configurations' && method === 'GET') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleGetPoolConfigurations(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/pool-configurations' && method === 'PUT') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUpdatePoolConfigurations(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 16. Session Lifecycle & Stage Transition routes
+    const startSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/start$/);
+    if (startSessionMatch && method === 'POST') {
+      const result = await handleStartSession(startSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    const pauseSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/pause$/);
+    if (pauseSessionMatch && method === 'POST') {
+      const result = await handlePauseSession(pauseSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    const resumeSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/resume$/);
+    if (resumeSessionMatch && method === 'POST') {
+      const result = await handleResumeSession(resumeSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    const transitionSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/transition$/);
+    if (transitionSessionMatch && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleTransitionStage(transitionSessionMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/setup/settings' && method === 'GET') {
+      const result = await handleGetSetupSettings();
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/setup/settings' && method === 'PATCH') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUpdateSetupSettings(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 8. 404 Route Not Found
+    reply(404, {
+      error: 'Not Found',
+      message: `API endpoint '${method} ${pathname}' does not exist on this server.`,
+    });
+  } catch (err: any) {
+    console.error(`[API Router Error] Unhandled exception on ${method} ${pathname}:`, err);
+    reply(500, {
+      error: 'Internal Server Error',
+      message: err.message || 'An unexpected server error occurred.',
+    });
+  }
+}

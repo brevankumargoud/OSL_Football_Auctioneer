@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { AuthSession, AuthStatus, AuthUser, LoginResult } from '../types/auth';
-import { authService } from '../lib/supabaseClient';
+import { supabase, authService, mapSupabaseSession } from '../lib/supabaseClient';
+import { Session, AuthChangeEvent } from '@supabase/supabase-js';
 
 interface AuthContextType {
   status: AuthStatus;
@@ -26,66 +27,154 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const isConfigured = authService.isConfigured();
   const requestIdRef = useRef<number>(0);
+  const adminCacheRef = useRef<{ userId: string; isAdmin: boolean } | null>(null);
 
-  const refreshAuth = useCallback(async () => {
-    const currentRequestId = ++requestIdRef.current;
-    setStatus('loading');
-    setError(null);
+  /**
+   * Core handler for applying a Supabase Session to React state.
+   * Caches administrator verification by userId to avoid redundant RPC calls on silent token refreshes.
+   */
+  const applySession = useCallback(
+    async (
+      supabaseSession: Session | null,
+      event?: AuthChangeEvent,
+      reqId?: number
+    ): Promise<boolean> => {
+      const currentReqId = reqId ?? ++requestIdRef.current;
 
-    const persisted = authService.getPersistedSession();
-    if (!persisted || !persisted.user) {
-      if (currentRequestId === requestIdRef.current) {
-        setSession(null);
-        setUser(null);
-        setIsAdmin(false);
-        setStatus('unauthenticated');
+      if (!supabaseSession || !supabaseSession.user) {
+        if (currentReqId === requestIdRef.current) {
+          adminCacheRef.current = null;
+          setSession(null);
+          setUser(null);
+          setIsAdmin(false);
+          setStatus('unauthenticated');
+        }
+        return false;
       }
+
+      const mapped = mapSupabaseSession(supabaseSession);
+      const userId = supabaseSession.user.id;
+
+      if (currentReqId === requestIdRef.current) {
+        setSession(mapped);
+        setUser(mapped.user);
+      }
+
+      // Check if we can reuse cached admin verification (e.g. on silent token refresh)
+      if (
+        event === 'TOKEN_REFRESHED' &&
+        adminCacheRef.current &&
+        adminCacheRef.current.userId === userId
+      ) {
+        const cachedAdmin = adminCacheRef.current.isAdmin;
+        if (currentReqId === requestIdRef.current) {
+          setIsAdmin(cachedAdmin);
+          setStatus(cachedAdmin ? 'authenticated_admin' : 'authenticated_non_admin');
+        }
+        return cachedAdmin;
+      }
+
+      // If user is already cached and this is not a force refresh or user change
+      if (adminCacheRef.current && adminCacheRef.current.userId === userId && event !== 'USER_UPDATED') {
+        const cachedAdmin = adminCacheRef.current.isAdmin;
+        if (currentReqId === requestIdRef.current) {
+          setIsAdmin(cachedAdmin);
+          setStatus(cachedAdmin ? 'authenticated_admin' : 'authenticated_non_admin');
+        }
+        return cachedAdmin;
+      }
+
+      // Authoritative database check via is_auction_admin() RPC or app_admin_users
+      try {
+        const adminVerified = await authService.verifyAdminStatus(
+          userId,
+          supabaseSession.access_token
+        );
+
+        if (currentReqId === requestIdRef.current) {
+          adminCacheRef.current = { userId, isAdmin: adminVerified };
+          setIsAdmin(adminVerified);
+          setStatus(adminVerified ? 'authenticated_admin' : 'authenticated_non_admin');
+        }
+        return adminVerified;
+      } catch (err: any) {
+        if (currentReqId === requestIdRef.current) {
+          setIsAdmin(false);
+          setStatus('error');
+          setError(err?.message || 'Failed to verify administrative authorization.');
+        }
+        return false;
+      }
+    },
+    []
+  );
+
+  /**
+   * Initializes Supabase session restoration and subscribes to auth state changes.
+   */
+  useEffect(() => {
+    let isMounted = true;
+    const reqId = ++requestIdRef.current;
+
+    if (!isConfigured) {
+      setStatus('unauthenticated');
       return;
     }
 
-    // Set immediate session for identity
-    setSession(persisted);
-    setUser(persisted.user);
-
-    try {
-      // Authoritative database check via is_auction_admin() RPC or app_admin_users
-      const adminVerified = await authService.verifyAdminStatus(
-        persisted.user.id,
-        persisted.accessToken
-      );
-
-      // Verify no subsequent request superseded this check
-      if (currentRequestId === requestIdRef.current) {
-        if (adminVerified) {
-          setIsAdmin(true);
-          setStatus('authenticated_admin');
+    // 1. Initial session restoration from official SDK (including legacy localStorage migration)
+    authService
+      .getSession()
+      .then((initialSession) => {
+        if (!isMounted || reqId !== requestIdRef.current) return;
+        if (initialSession) {
+          applySession(initialSession, 'INITIAL_SESSION' as AuthChangeEvent, reqId);
         } else {
-          setIsAdmin(false);
-          setStatus('authenticated_non_admin');
+          setStatus('unauthenticated');
         }
-      }
-    } catch (err: any) {
-      if (currentRequestId === requestIdRef.current) {
+      })
+      .catch((err) => {
+        if (!isMounted || reqId !== requestIdRef.current) return;
+        console.warn('Initial session restoration error:', err);
+        setStatus('unauthenticated');
+      });
+
+    // 2. Subscribe to official Supabase SDK auth events
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(async (event, newSession) => {
+      if (!isMounted) return;
+
+      if (event === 'SIGNED_OUT') {
+        adminCacheRef.current = null;
+        setSession(null);
+        setUser(null);
         setIsAdmin(false);
-        setStatus('error');
-        setError(err?.message || 'Failed to verify administrative authorization.');
+        setError(null);
+        setStatus('unauthenticated');
+        return;
       }
-    }
-  }, []);
 
-  useEffect(() => {
-    refreshAuth();
-  }, [refreshAuth]);
+      await applySession(newSession, event);
+    });
 
+    return () => {
+      isMounted = false;
+      subscription.unsubscribe();
+    };
+  }, [isConfigured, applySession]);
+
+  /**
+   * Sign in using the official Supabase SDK
+   */
   const signIn = async (email: string, password: string): Promise<LoginResult> => {
-    const currentRequestId = ++requestIdRef.current;
+    const currentReqId = ++requestIdRef.current;
     setStatus('loading');
     setError(null);
 
     const res = await authService.signInWithPassword(email, password);
 
-    // If an abort or logout intervened, ignore response
-    if (currentRequestId !== requestIdRef.current) {
+    // If an abort or logout intervened, discard response
+    if (currentReqId !== requestIdRef.current) {
       return { success: false, error: 'Sign in request superseded.' };
     }
 
@@ -95,7 +184,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { success: false, error: res.error };
     }
 
-    if (res.session) {
+    if (res.session && res.rawSession) {
+      adminCacheRef.current = { userId: res.session.user.id, isAdmin: res.isAdmin };
       setSession(res.session);
       setUser(res.session.user);
       setIsAdmin(res.isAdmin);
@@ -107,19 +197,53 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return { success: false, error: 'Authentication returned an invalid response.' };
   };
 
+  /**
+   * Sign out and clear active session immediately across state and SDK
+   */
   const signOut = async () => {
-    // Invalidate immediately to prevent content flashes or race conditions
     ++requestIdRef.current;
-    const token = session?.accessToken;
+    adminCacheRef.current = null;
 
+    // Invalidate state immediately to prevent protected content flashes
     setSession(null);
     setUser(null);
     setIsAdmin(false);
     setError(null);
     setStatus('unauthenticated');
 
-    await authService.signOut(token);
+    await authService.signOut();
   };
+
+  /**
+   * Force re-verification of the authenticated session and administrative privileges
+   */
+  const refreshAuth = useCallback(async () => {
+    const currentReqId = ++requestIdRef.current;
+    setStatus('loading');
+    setError(null);
+    adminCacheRef.current = null;
+
+    try {
+      const activeSession = await authService.getSession();
+      if (currentReqId !== requestIdRef.current) return;
+
+      if (!activeSession) {
+        setSession(null);
+        setUser(null);
+        setIsAdmin(false);
+        setStatus('unauthenticated');
+        return;
+      }
+
+      await applySession(activeSession, 'USER_UPDATED', currentReqId);
+    } catch (err: any) {
+      if (currentReqId === requestIdRef.current) {
+        setIsAdmin(false);
+        setStatus('error');
+        setError(err?.message || 'Failed to refresh authentication session.');
+      }
+    }
+  }, [applySession]);
 
   return (
     <AuthContext.Provider

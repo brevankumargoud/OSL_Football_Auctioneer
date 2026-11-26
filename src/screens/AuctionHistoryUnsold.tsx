@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useAuction } from '../context/AuctionContext';
+import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
 
 export const AuctionHistoryUnsold: React.FC = () => {
   const { state } = useAuction();
@@ -14,11 +15,13 @@ export const AuctionHistoryUnsold: React.FC = () => {
     const matchesOutcome =
       outcomeFilter === 'all' || item.outcome === outcomeFilter;
     const q = searchQuery.toLowerCase().trim();
+    const pos = normalizePosition(item.role).toLowerCase();
     const matchesSearch =
       q === '' ||
       item.playerName.toLowerCase().includes(q) ||
       (item.winningTeam && item.winningTeam.toLowerCase().includes(q)) ||
-      (item.role && item.role.toLowerCase().includes(q));
+      (item.role && item.role.toLowerCase().includes(q)) ||
+      pos.includes(q);
     return matchesOutcome && matchesSearch;
   });
 
@@ -116,17 +119,18 @@ export const AuctionHistoryUnsold: React.FC = () => {
                 <tr className="border-b border-surface-border/70 bg-surface-dark/70 text-text-muted font-display text-xs uppercase tracking-wider">
                   <th className="py-3 px-4 font-bold">Lot #</th>
                   <th className="py-3 px-4 font-bold">Player Name</th>
+                  <th className="py-3 px-4 font-bold">Position</th>
                   <th className="py-3 px-4 font-bold">Pool</th>
                   <th className="py-3 px-4 font-bold">Outcome</th>
                   <th className="py-3 px-4 font-bold">Winning Team</th>
                   <th className="py-3 px-4 font-bold text-right">Final Price</th>
-                  <th className="py-3 px-4 font-bold text-right">Time</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-surface-border/40 font-body text-sm text-text-main">
                 {filteredHistory.length > 0 ? (
                   filteredHistory.map((item) => {
                     const isSold = item.outcome === 'sold';
+                    const normPosition = normalizePosition(item.role);
                     return (
                       <tr
                         key={item.id}
@@ -144,9 +148,15 @@ export const AuctionHistoryUnsold: React.FC = () => {
                           #{String(item.lotNumber).padStart(2, '0')}
                         </td>
                         <td className="py-3.5 px-4 font-semibold text-white">
-                          {item.playerName}{' '}
-                          <span className="font-normal text-xs text-text-muted ml-1">
-                            ({item.role})
+                          {item.playerName}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span
+                            className={`inline-block px-2.5 py-0.5 rounded text-xs font-mono font-medium ${getPositionBadgeClass(
+                              normPosition
+                            )}`}
+                          >
+                            {normPosition}
                           </span>
                         </td>
                         <td className="py-3.5 px-4">
@@ -186,9 +196,6 @@ export const AuctionHistoryUnsold: React.FC = () => {
                           }`}
                         >
                           {isSold ? `₹ ${item.finalPrice?.toLocaleString('en-IN')}` : '—'}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono text-xs text-text-muted">
-                          {item.time}
                         </td>
                       </tr>
                     );

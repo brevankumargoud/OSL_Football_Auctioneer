@@ -1,17 +1,11 @@
-import { AuthSession, AuthUser } from '../types/auth';
+import { createClient, SupabaseClient, Session } from '@supabase/supabase-js';
+import { AuthSession } from '../types/auth';
 
-const STORAGE_KEY = 'osl_auth_session';
+export const LEGACY_STORAGE_KEY = 'osl_auth_session';
 
-export const SUPABASE_URL = (
-  import.meta.env.VITE_SUPABASE_URL ||
-  import.meta.env.SUPABASE_URL ||
-  ''
-).replace(/\/+$/, '');
+export const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
 
-export const SUPABASE_ANON_KEY =
-  import.meta.env.VITE_SUPABASE_ANON_KEY ||
-  import.meta.env.PUBLISHABLE_KEY ||
-  '';
+export const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
 
 export const isSupabaseConfigured = (): boolean => {
   return (
@@ -22,80 +16,179 @@ export const isSupabaseConfigured = (): boolean => {
   );
 };
 
+/**
+ * Singleton instance of the official Supabase Client configured for Vite SPA.
+ * Handles automatic session persistence (in localStorage), silent token refreshes,
+ * and standard auth event propagation.
+ */
+export const supabase: SupabaseClient = createClient(
+  SUPABASE_URL || 'https://placeholder.supabase.co',
+  SUPABASE_ANON_KEY || 'placeholder-anon-key',
+  {
+    auth: {
+      persistSession: true,
+      autoRefreshToken: true,
+      detectSessionInUrl: true,
+      storage: typeof window !== 'undefined' ? window.localStorage : undefined,
+    },
+  }
+);
+
+/**
+ * Helper to map Supabase SDK Session to application's internal AuthSession format
+ * for 100% backward compatibility across all existing UI screens.
+ */
+export function mapSupabaseSession(session: Session): AuthSession {
+  return {
+    accessToken: session.access_token,
+    refreshToken: session.refresh_token,
+    expiresAt: session.expires_at || Math.floor(Date.now() / 1000) + 3600,
+    user: {
+      id: session.user.id,
+      email: session.user.email || '',
+      appMetadata: session.user.app_metadata,
+      userMetadata: session.user.user_metadata,
+      createdAt: session.user.created_at,
+    },
+  };
+}
+
 export const authService = {
   isConfigured: isSupabaseConfigured,
 
-  getPersistedSession(): AuthSession | null {
+  /**
+   * Safe migration helper for existing sessions stored under legacy key 'osl_auth_session'.
+   * If a legacy token exists and SDK does not have an active session, restores it into SDK.
+   */
+  async migrateLegacySession(): Promise<Session | null> {
+    if (typeof window === 'undefined') return null;
+
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(LEGACY_STORAGE_KEY);
       if (!raw) return null;
-      const session = JSON.parse(raw) as AuthSession;
-      // Check token expiration (allow 30s buffer)
-      if (session.expiresAt && Date.now() / 1000 > session.expiresAt - 30) {
-        localStorage.removeItem(STORAGE_KEY);
+
+      const legacy = JSON.parse(raw);
+      if (legacy?.accessToken && legacy?.refreshToken) {
+        // Check if token expiration allows restoration
+        const isNotExpired = !legacy.expiresAt || Date.now() / 1000 < legacy.expiresAt - 30;
+        if (isNotExpired) {
+          const { data, error } = await supabase.auth.setSession({
+            access_token: legacy.accessToken,
+            refresh_token: legacy.refreshToken,
+          });
+
+          if (!error && data?.session) {
+            // Migration completed: clean up legacy key
+            localStorage.removeItem(LEGACY_STORAGE_KEY);
+            return data.session;
+          }
+        }
+      }
+      // If expired or invalid, remove stale legacy key
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
+    } catch (err) {
+      console.warn('Legacy session migration encountered an error:', err);
+    }
+    return null;
+  },
+
+  /**
+   * Retrieves active session from the official Supabase SDK, falling back to legacy migration if needed.
+   */
+  async getSession(): Promise<Session | null> {
+    if (!isSupabaseConfigured()) {
+      return null;
+    }
+
+    try {
+      const { data: { session }, error } = await supabase.auth.getSession();
+      if (error) {
+        console.warn('Supabase SDK getSession returned error:', error);
         return null;
       }
-      return session;
-    } catch {
-      localStorage.removeItem(STORAGE_KEY);
+
+      if (session) {
+        return session;
+      }
+
+      // If SDK has no session, check for legacy session migration
+      return await this.migrateLegacySession();
+    } catch (err) {
+      console.warn('Unexpected error in getSession:', err);
       return null;
     }
   },
 
-  setPersistedSession(session: AuthSession | null): void {
+  /**
+   * Legacy method for synchronous persisted session inspection (backward compatibility)
+   */
+  getPersistedSession(): AuthSession | null {
+    if (typeof window === 'undefined') return null;
+
     try {
-      if (session) {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(session));
-      } else {
-        localStorage.removeItem(STORAGE_KEY);
+      // Check legacy key first
+      const rawLegacy = localStorage.getItem(LEGACY_STORAGE_KEY);
+      if (rawLegacy) {
+        const legacy = JSON.parse(rawLegacy) as AuthSession;
+        if (legacy.expiresAt && Date.now() / 1000 > legacy.expiresAt - 30) {
+          localStorage.removeItem(LEGACY_STORAGE_KEY);
+          return null;
+        }
+        return legacy;
       }
+
+      // Check standard Supabase storage items if any
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key && (key.startsWith('sb-') && key.endsWith('-auth-token'))) {
+          const raw = localStorage.getItem(key);
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && parsed.access_token && parsed.user) {
+              return mapSupabaseSession(parsed);
+            }
+          }
+        }
+      }
+      return null;
     } catch {
-      // Fallback if localStorage quota or disabled
+      return null;
     }
   },
 
   /**
-   * Verify whether the authenticated user possesses administrator privileges
-   * in the database via the authoritative is_auction_admin() RPC function or app_admin_users table.
+   * Authoritative administrator privilege verification using Supabase SDK:
+   * 1. RPC function is_auction_admin()
+   * 2. Direct query on app_admin_users table (allowed by RLS for user_id = auth.uid())
+   * 3. Server-controlled app_metadata.role
    */
-  async verifyAdminStatus(userId: string, accessToken: string): Promise<boolean> {
+  async verifyAdminStatus(userId: string, _accessToken?: string): Promise<boolean> {
     if (!isSupabaseConfigured()) return false;
 
     try {
-      // Call authoritative RPC is_auction_admin()
-      const rpcResponse = await fetch(`${SUPABASE_URL}/rest/v1/rpc/is_auction_admin`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${accessToken}`,
-        },
-        body: JSON.stringify({}),
-      });
+      // 1. Authoritative RPC check: executes is_auction_admin() in PostgreSQL
+      const { data: rpcResult, error: rpcError } = await supabase.rpc('is_auction_admin');
 
-      if (rpcResponse.ok) {
-        const result = await rpcResponse.json();
-        if (typeof result === 'boolean') {
-          return result;
-        }
+      if (!rpcError && typeof rpcResult === 'boolean') {
+        return rpcResult;
       }
 
-      // Fallback: Query app_admin_users directly (allowed by RLS: user_id = auth.uid())
-      const tableResponse = await fetch(
-        `${SUPABASE_URL}/rest/v1/app_admin_users?user_id=eq.${encodeURIComponent(
-          userId
-        )}&select=role`,
-        {
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${accessToken}`,
-          },
-        }
-      );
+      // 2. Fallback: Query app_admin_users registry directly
+      const { data: adminRows, error: tableError } = await supabase
+        .from('app_admin_users')
+        .select('role')
+        .eq('user_id', userId)
+        .in('role', ['auction_admin', 'super_admin'])
+        .limit(1);
 
-      if (tableResponse.ok) {
-        const rows = await tableResponse.json();
-        return Array.isArray(rows) && rows.length > 0;
+      if (!tableError && Array.isArray(adminRows) && adminRows.length > 0) {
+        return true;
+      }
+
+      // 3. Check server-controlled app_metadata (never editable by client)
+      const { data: { user } } = await supabase.auth.getUser();
+      if (user?.app_metadata?.role && ['auction_admin', 'super_admin'].includes(user.app_metadata.role)) {
+        return true;
       }
 
       return false;
@@ -106,19 +199,21 @@ export const authService = {
   },
 
   /**
-   * Sign in using Supabase Auth (GoTrue REST API)
+   * Sign in using the official Supabase SDK signInWithPassword method
    */
   async signInWithPassword(
     email: string,
     password: string
   ): Promise<{
     session: AuthSession | null;
+    rawSession: Session | null;
     isAdmin: boolean;
     error: string | null;
   }> {
     if (!isSupabaseConfigured()) {
       return {
         session: null,
+        rawSession: null,
         isAdmin: false,
         error:
           'Supabase credentials are not configured. Please define VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your environment (.env file).',
@@ -126,56 +221,44 @@ export const authService = {
     }
 
     try {
-      const response = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          apikey: SUPABASE_ANON_KEY,
-          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-        },
-        body: JSON.stringify({
-          email: email.trim().toLowerCase(),
-          password,
-        }),
+      const { data, error } = await supabase.auth.signInWithPassword({
+        email: email.trim().toLowerCase(),
+        password,
       });
 
-      const data = await response.json();
-
-      if (!response.ok) {
-        const message =
-          data.error_description ||
-          data.msg ||
-          data.message ||
-          (response.status === 400
-            ? 'Invalid email or password.'
-            : 'Authentication failed. Please verify your credentials.');
-        return { session: null, isAdmin: false, error: message };
+      if (error) {
+        return {
+          session: null,
+          rawSession: null,
+          isAdmin: false,
+          error: error.message || 'Authentication failed. Please verify your credentials.',
+        };
       }
 
-      const authUser: AuthUser = {
-        id: data.user.id,
-        email: data.user.email,
-        appMetadata: data.user.app_metadata,
-        userMetadata: data.user.user_metadata,
-        createdAt: data.user.created_at,
+      if (!data.session || !data.user) {
+        return {
+          session: null,
+          rawSession: null,
+          isAdmin: false,
+          error: 'Authentication did not return an active session.',
+        };
+      }
+
+      const mappedSession = mapSupabaseSession(data.session);
+
+      // Verify authoritative database administrator status
+      const isAdmin = await this.verifyAdminStatus(data.user.id);
+
+      return {
+        session: mappedSession,
+        rawSession: data.session,
+        isAdmin,
+        error: null,
       };
-
-      const session: AuthSession = {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token,
-        expiresAt: Math.floor(Date.now() / 1000) + (data.expires_in || 3600),
-        user: authUser,
-      };
-
-      // Server-side database verification of admin privileges
-      const isAdmin = await this.verifyAdminStatus(authUser.id, session.accessToken);
-
-      this.setPersistedSession(session);
-
-      return { session, isAdmin, error: null };
     } catch (err: any) {
       return {
         session: null,
+        rawSession: null,
         isAdmin: false,
         error:
           err.message ||
@@ -185,22 +268,27 @@ export const authService = {
   },
 
   /**
-   * Terminate current authenticated session
+   * Terminate current authenticated session using the official Supabase SDK signOut method
    */
-  async signOut(accessToken?: string): Promise<void> {
-    if (isSupabaseConfigured() && accessToken) {
-      try {
-        await fetch(`${SUPABASE_URL}/auth/v1/logout`, {
-          method: 'POST',
-          headers: {
-            apikey: SUPABASE_ANON_KEY,
-            Authorization: `Bearer ${accessToken}`,
-          },
-        });
-      } catch (err) {
-        console.warn('Network error during Supabase logout:', err);
-      }
+  async signOut(): Promise<{ error: string | null }> {
+    if (typeof window !== 'undefined') {
+      localStorage.removeItem(LEGACY_STORAGE_KEY);
     }
-    this.setPersistedSession(null);
+
+    if (!isSupabaseConfigured()) {
+      return { error: null };
+    }
+
+    try {
+      const { error } = await supabase.auth.signOut();
+      if (error) {
+        console.warn('Supabase SDK signOut error:', error);
+        return { error: error.message };
+      }
+      return { error: null };
+    } catch (err: any) {
+      console.warn('Network error during Supabase logout:', err);
+      return { error: err.message };
+    }
   },
 };

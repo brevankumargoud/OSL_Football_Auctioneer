@@ -1,9 +1,11 @@
 import React from 'react';
 import { NavLink, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { useAuction } from '../context/AuctionContext';
 
 export const Header: React.FC = () => {
   const { user, isAdmin, signOut } = useAuth();
+  const { activeSession } = useAuction();
   const navigate = useNavigate();
 
   const navItems = [
@@ -33,7 +35,7 @@ export const Header: React.FC = () => {
                 OSL AUCTION ENGINE
               </span>
               <span className="font-mono text-xs text-on-surface-muted uppercase tracking-widest font-medium hidden 2xl:inline">
-                // 2025-26 SEASON
+                // {activeSession?.season_label || '2025-26 SEASON'}
               </span>
             </div>
           </div>

@@ -1,3 +1,5 @@
+import type { DbPoolConfiguration } from './types/database';
+
 export type PlayerRole = 'Forward' | 'Midfielder' | 'Defender' | 'Goalkeeper';
 
 export type PlayerPool = 'Pool A' | 'Pool B';
@@ -21,9 +23,11 @@ export interface Player {
   basePrice: number;
   dept?: string;
   photoUrl?: string;
+  photoPath?: string;
   status: PlayerStatus;
   soldPrice?: number;
   winningTeam?: string;
+  teamId?: string; // Database UUID of team
   soldTime?: string;
   isCaptain?: boolean;
   isRetained?: boolean;
@@ -45,6 +49,7 @@ export interface Team {
 export interface AuctionHistoryItem {
   id: string;
   lotNumber: number;
+  playerId?: string;
   playerName: string;
   role: string;
   pool: string;
@@ -52,6 +57,36 @@ export interface AuctionHistoryItem {
   winningTeam?: string;
   finalPrice?: number;
   time: string;
+  settledAt?: string;
+  finalizedAt?: number;
+}
+
+export interface ActiveLotPlayer {
+  id: string; // Database UUID
+  name: string;
+  role: PlayerRole;
+  roleDetail?: string;
+  pool: PlayerPool;
+  dept?: string;
+  photoUrl?: string;
+  photoPath?: string | null;
+  isCaptain?: boolean;
+  isRetained?: boolean;
+}
+
+export interface ActiveLotDetails {
+  id: string; // Lot UUID
+  sessionId: string;
+  lotNumber: number;
+  poolAtDraw: 'Pool A' | 'Pool B' | 'Unsold Final';
+  outcome: 'active' | 'sold' | 'unsold';
+  basePrice: number;
+  currentBid: number;
+  leadingTeamId: string | null;
+  leadingTeamName: string | null;
+  drawnAt: string;
+  player: ActiveLotPlayer | null;
+  bids: BidHistoryEntry[];
 }
 
 export type ActiveAuctionPool = 'Pool A' | 'Pool B' | 'Unsold';
@@ -59,30 +94,52 @@ export type ActiveAuctionPool = 'Pool A' | 'Pool B' | 'Unsold';
 export interface AuctionState {
   teams: Team[];
   players: Player[];
+  captains: Player[];
+  retainedPlayers: Player[];
+  squadPlayers: Player[];
   history: AuctionHistoryItem[];
   activePool: ActiveAuctionPool;
   currentLotId: string | null;
+  activeLot?: ActiveLotDetails | null;
   currentBid: number;
   leadingTeam: string | null;
   selectedBiddingTeam: string;
   poolABasePrice: number;
   poolBBasePrice: number;
+  poolConfigs: DbPoolConfiguration[];
   unsoldQueue: string[]; // FIFO order of player IDs that became unsold
   currentLotBids: BidHistoryEntry[];
   isLiveAuctionStarted: boolean;
+  activeSessionId?: string | null;
+  isDatabaseLoaded?: boolean;
+  dbError?: string | null;
 }
 
 export type AuctionAction =
   | { type: 'SELECT_BIDDING_TEAM'; payload: string }
-  | { type: 'RECORD_BID'; payload: { amount: number; team: string } }
-  | { type: 'MARK_SOLD'; payload: { team: string; amount: number } }
-  | { type: 'MARK_UNSOLD' }
-  | { type: 'DRAW_NEXT_PLAYER' }
-  | { type: 'PROCEED_TO_POOL_B' }
-  | { type: 'START_UNSOLD_AUCTION' }
-  | { type: 'UPDATE_POOL_PRICE'; payload: { pool: 'Pool A' | 'Pool B'; price: number } }
-  | { type: 'UPDATE_PLAYER_POOL'; payload: { playerId: string; pool: PlayerPool } }
-  | { type: 'ADD_PLAYER'; payload: Omit<Player, 'id' | 'status'> }
-  | { type: 'REMOVE_PLAYER'; payload: string }
-  | { type: 'START_AUCTION' }
-  | { type: 'RESET_AUCTION' };
+  | {
+      type: 'HYDRATE_DATABASE_STATE';
+      payload: {
+        sessionId: string | null;
+        activePool: ActiveAuctionPool;
+        isLiveAuctionStarted: boolean;
+        teams: Team[];
+        players: Player[];
+        captains: Player[];
+        retainedPlayers: Player[];
+        squadPlayers: Player[];
+        history: AuctionHistoryItem[];
+        unsoldQueue: string[];
+        poolConfigs: DbPoolConfiguration[];
+        poolABasePrice: number;
+        poolBBasePrice: number;
+      };
+    }
+  | {
+      type: 'SET_DATABASE_ERROR';
+      payload: string | null;
+    }
+  | {
+      type: 'SET_ACTIVE_LOT';
+      payload: ActiveLotDetails | null;
+    };

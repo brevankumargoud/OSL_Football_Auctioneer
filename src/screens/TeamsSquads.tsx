@@ -1,15 +1,40 @@
 import React, { useState, useEffect } from 'react';
 import { useAuction } from '../context/AuctionContext';
 import { Player } from '../types';
+import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
+import { Modal } from '../components/Modal';
 
 export const TeamsSquads: React.FC = () => {
-  const { state, allSquadMembersForTeam } = useAuction();
-  const [selectedTeamId, setSelectedTeamId] = useState<string>('ongole-guardians');
+  const {
+    state,
+    allSquadMembersForTeam,
+    isLoading,
+    error,
+    refreshData,
+    activeSession,
+  } = useAuction();
+  const [selectedTeamId, setSelectedTeamId] = useState<string>('');
   const [inspectedPlayer, setInspectedPlayer] = useState<Player | null>(null);
+  const [dossierImgFailed, setDossierImgFailed] = useState<boolean>(false);
+
+  useEffect(() => {
+    setDossierImgFailed(false);
+  }, [inspectedPlayer?.id, inspectedPlayer?.photoUrl]);
+
+  // Automatically select the first database team UUID once teams load from database
+  useEffect(() => {
+    if (state.teams.length > 0) {
+      if (!selectedTeamId || !state.teams.some((t) => t.id === selectedTeamId)) {
+        setSelectedTeamId(state.teams[0].id);
+      }
+    }
+  }, [state.teams, selectedTeamId]);
 
   const selectedTeam =
     state.teams.find((t) => t.id === selectedTeamId) || state.teams[0];
-  const squadMembers = allSquadMembersForTeam(selectedTeam.name);
+  const squadMembers = selectedTeam
+    ? allSquadMembersForTeam(selectedTeam.id)
+    : [];
 
   // Close dossier on Escape key
   useEffect(() => {
@@ -22,32 +47,112 @@ export const TeamsSquads: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Position badge colors matching Stitch template
-  const getRoleBadge = (role: string) => {
-    switch (role.toLowerCase()) {
-      case 'forward':
-        return 'bg-red-500/10 text-red-400 border border-red-500/20';
-      case 'midfielder':
-        return 'bg-blue-500/10 text-blue-400 border border-blue-500/20';
-      case 'defender':
-        return 'bg-[#10B981]/10 text-[#10B981] border border-[#10B981]/20';
-      case 'goalkeeper':
-        return 'bg-amber-500/10 text-amber-400 border border-amber-500/20';
-      default:
-        return 'bg-surface-border text-on-surface-muted border border-surface-border';
-    }
-  };
+  // 1. Loading State
+  if (isLoading && state.teams.length === 0) {
+    return (
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-12 space-y-8 animate-page-fade">
+        <div className="space-y-1">
+          <h1 className="font-headline text-4xl sm:text-5xl font-bold uppercase tracking-tight text-text-warm">
+            Teams &amp; Squads
+          </h1>
+          <p className="text-text-muted text-base">
+            Connecting to Supabase PostgreSQL &amp; retrieving authoritative franchise rosters...
+          </p>
+        </div>
+        <div className="bg-card-slate rounded-xl border border-border-slate p-12 text-center flex flex-col items-center justify-center space-y-4 shadow-xl">
+          <div className="w-12 h-12 border-4 border-accent-lime/30 border-t-accent-lime rounded-full animate-spin"></div>
+          <div className="font-mono text-sm text-text-warm uppercase tracking-wider">
+            Loading team purse balances &amp; squad rosters from Supabase...
+          </div>
+        </div>
+      </main>
+    );
+  }
+
+  // 2. Error State
+  if (error && state.teams.length === 0) {
+    return (
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-12 space-y-8 animate-page-fade">
+        <div className="space-y-1">
+          <h1 className="font-headline text-4xl sm:text-5xl font-bold uppercase tracking-tight text-text-warm">
+            Teams &amp; Squads
+          </h1>
+          <p className="text-text-muted text-base">
+            Database Connection Error
+          </p>
+        </div>
+        <div className="bg-red-500/10 border-2 border-red-500/40 rounded-xl p-8 text-center flex flex-col items-center justify-center space-y-4 shadow-xl">
+          <span className="material-symbols-outlined text-4xl text-red-400">error</span>
+          <h2 className="font-headline text-2xl font-bold text-red-400 uppercase tracking-tight">
+            Failed to load database records
+          </h2>
+          <p className="font-mono text-sm text-text-muted max-w-xl">
+            {error}
+          </p>
+          <button
+            type="button"
+            onClick={() => refreshData()}
+            className="mt-2 px-6 py-2.5 rounded-lg bg-surface-dark border border-red-500/50 hover:border-red-400 font-mono text-xs uppercase font-bold text-red-300 hover:text-white transition-colors"
+          >
+            Retry Database Connection
+          </button>
+        </div>
+      </main>
+    );
+  }
+
+  // 3. Empty State (no teams found in active session)
+  if (!selectedTeam) {
+    return (
+      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-12 space-y-8 animate-page-fade">
+        <div className="space-y-1">
+          <h1 className="font-headline text-4xl sm:text-5xl font-bold uppercase tracking-tight text-text-warm">
+            Teams &amp; Squads
+          </h1>
+          <p className="text-text-muted text-base">
+            No active franchise rosters found
+          </p>
+        </div>
+        <div className="bg-card-slate rounded-xl border border-border-slate p-12 text-center flex flex-col items-center justify-center space-y-4 shadow-xl">
+          <span className="material-symbols-outlined text-4xl text-text-muted">sports_soccer</span>
+          <h2 className="font-headline text-2xl font-bold text-text-warm uppercase tracking-tight">
+            No Teams Found
+          </h2>
+          <p className="font-mono text-sm text-text-muted max-w-md">
+            No participating teams were found in the current auction session ({activeSession?.season_label || 'Draft'}).
+          </p>
+          <button
+            type="button"
+            onClick={() => refreshData()}
+            className="mt-2 px-6 py-2.5 rounded-lg bg-surface-dark border border-border-slate hover:border-accent-lime font-mono text-xs uppercase font-bold text-text-warm hover:text-accent-lime transition-colors"
+          >
+            Refresh Data
+          </button>
+        </div>
+      </main>
+    );
+  }
+
 
   return (
     <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-12 space-y-8 animate-page-fade">
       {/* 2. TITLE & CONCISE OVERVIEW */}
-      <div className="space-y-1">
-        <h1 className="font-headline text-4xl sm:text-5xl font-bold uppercase tracking-tight text-text-warm">
-          Teams &amp; Squads
-        </h1>
-        <p className="text-text-muted text-base">
-          Overview of team budgets and acquired squad rosters. Click any player row to inspect their dossier and bid history.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border-slate/40 pb-4">
+        <div className="space-y-1">
+          <h1 className="font-headline text-4xl sm:text-5xl font-bold uppercase tracking-tight text-text-warm">
+            Teams &amp; Squads
+          </h1>
+          <p className="text-text-muted text-base">
+            Authoritative database rosters &amp; franchise purse balances. Click any player row to inspect their profile and recorded bid ledger.
+          </p>
+        </div>
+        {activeSession && (
+          <div className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-card-slate border border-border-slate self-start sm:self-auto font-mono text-xs text-text-muted shrink-0 shadow-sm">
+            <span className="w-2 h-2 rounded-full bg-accent-lime animate-pulse"></span>
+            <span className="text-text-warm font-bold uppercase tracking-wider">{activeSession.season_label}</span>
+            <span className="text-accent-lime uppercase font-semibold">[{activeSession.status}]</span>
+          </div>
+        )}
       </div>
 
       {/* 3. FIVE TEAMS OVERVIEW / SELECTOR */}
@@ -176,7 +281,14 @@ export const TeamsSquads: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-border-slate/50 text-sm">
-              {squadMembers.map((member: Player) => {
+              {squadMembers.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="py-8 text-center font-mono text-xs text-text-muted">
+                    No athletes currently assigned to this franchise squad in the active tournament session.
+                  </td>
+                </tr>
+              ) : (
+                squadMembers.map((member: Player) => {
                 const initials = member.name
                   .split(' ')
                   .map((n) => n[0])
@@ -201,24 +313,25 @@ export const TeamsSquads: React.FC = () => {
                       member.isCaptain ? 'bg-accent-lime/5' : ''
                     }`}
                   >
-                    <td className="py-3.5 px-5">
-                      <div className="flex items-center gap-3">
+                    <td className="py-3 sm:py-3.5 px-5">
+                      <div className="flex items-center gap-3.5">
+                        {/* Enlarged Player Photo for Team Roster Inspection */}
                         {member.photoUrl ? (
-                          <div className="w-8 h-8 rounded bg-background overflow-hidden shrink-0 border border-border-slate/60 group-hover:border-accent-lime/50 transition-colors">
+                          <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-xl bg-background overflow-hidden shrink-0 border-2 border-border-slate group-hover:border-accent-lime transition-all shadow-md">
                             <img
                               alt={member.name}
-                              className="w-full h-full object-cover"
+                              className="w-full h-full object-cover object-top"
                               src={member.photoUrl}
                             />
                           </div>
                         ) : (
-                          <div className="w-8 h-8 rounded bg-background border border-accent-lime/40 overflow-hidden shrink-0 flex items-center justify-center font-headline font-bold text-accent-lime text-sm group-hover:border-accent-lime transition-colors">
+                          <div className="w-14 h-14 sm:w-16 sm:h-16 rounded-xl bg-background border-2 border-accent-lime/40 overflow-hidden shrink-0 flex items-center justify-center font-headline font-bold text-accent-lime text-base sm:text-lg group-hover:border-accent-lime transition-colors shadow-md">
                             {initials}
                           </div>
                         )}
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className="font-semibold text-text-warm block group-hover:text-accent-lime transition-colors">
+                            <span className="font-semibold text-text-warm block group-hover:text-accent-lime transition-colors text-sm sm:text-base">
                               {member.name}
                             </span>
                             {member.isCaptain && (
@@ -240,11 +353,11 @@ export const TeamsSquads: React.FC = () => {
                     </td>
                     <td className="py-3.5 px-5">
                       <span
-                        className={`inline-block px-2.5 py-0.5 rounded text-xs font-mono font-medium ${getRoleBadge(
+                        className={`inline-block px-2.5 py-0.5 rounded text-xs font-mono font-medium ${getPositionBadgeClass(
                           member.role
                         )}`}
                       >
-                        {member.role}
+                        {normalizePosition(member.role)}
                       </span>
                     </td>
                     <td className="py-3.5 px-5 font-mono text-xs text-text-muted">
@@ -271,7 +384,7 @@ export const TeamsSquads: React.FC = () => {
                     </td>
                   </tr>
                 );
-              })}
+              }))}
             </tbody>
           </table>
         </div>
@@ -292,20 +405,16 @@ export const TeamsSquads: React.FC = () => {
       </section>
 
       {/* PLAYER CARD & BID HISTORY DOSSIER MODAL */}
-      {inspectedPlayer && (
-        <div
-          className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-3 sm:p-4 backdrop-blur-sm animate-modal-backdrop"
-          onClick={() => setInspectedPlayer(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label="Player Dossier"
-        >
-          <div
-            className="bg-surface-card border border-border-slate rounded-xl max-w-2xl w-full shadow-2xl flex flex-col max-h-[85vh] sm:max-h-[88vh] overflow-hidden animate-modal-pop"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* Modal Header: Fixed & Accessible */}
-            <div className="flex-shrink-0 flex items-center justify-between px-5 sm:px-6 py-4 border-b border-border-slate bg-surface-card">
+      <Modal
+        isOpen={Boolean(inspectedPlayer)}
+        onClose={() => setInspectedPlayer(null)}
+        maxWidthClass="max-w-2xl"
+        ariaLabel="Player Dossier"
+      >
+        {inspectedPlayer && (
+          <>
+            {/* Modal Header: Fixed & Compact */}
+            <div className="flex-shrink-0 flex items-center justify-between px-5 py-3 border-b border-border-slate bg-surface-card">
               <div className="flex items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-full bg-accent-lime animate-pulse"></span>
                 <span className="font-mono text-xs uppercase font-bold text-text-muted tracking-widest">
@@ -322,37 +431,41 @@ export const TeamsSquads: React.FC = () => {
               </button>
             </div>
 
-            {/* Stable Player Profile Card: Fixed dimensions and consistent layout across all players */}
-            <div className="flex-shrink-0 p-5 sm:p-6 pb-3">
-              <div className="bg-surface-dark border border-border-slate rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row items-center sm:items-start gap-5 relative overflow-hidden">
-                {/* Player Photo / Avatar */}
-                <div className="w-28 h-36 sm:w-32 sm:h-40 rounded-lg bg-surface-card border border-border-slate overflow-hidden shrink-0 shadow relative flex items-center justify-center">
-                  {inspectedPlayer.photoUrl ? (
+            {/* Scrollable Body: Ensures Profile + Bid History fit comfortably at 100% zoom */}
+            <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4 sm:p-5 space-y-4">
+              <div className="bg-surface-dark border border-border-slate rounded-xl p-3.5 sm:p-4 flex flex-col sm:flex-row items-center sm:items-stretch gap-4 relative overflow-hidden">
+                {/* Compact Player Photo / Avatar */}
+                <div className="w-28 h-32 sm:w-36 sm:h-40 rounded-xl bg-surface-card border-2 border-border-slate overflow-hidden shrink-0 shadow-xl relative flex items-center justify-center">
+                  {inspectedPlayer.photoUrl && !dossierImgFailed ? (
                     <img
                       alt={inspectedPlayer.name}
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-cover object-top"
                       src={inspectedPlayer.photoUrl}
+                      onError={() => setDossierImgFailed(true)}
                     />
                   ) : (
-                    <div className="w-full h-full flex items-center justify-center bg-surface-card font-headline text-3xl font-bold text-accent-lime">
-                      {inspectedPlayer.name
-                        .split(' ')
-                        .map((n) => n[0])
-                        .join('')
-                        .slice(0, 2)
-                        .toUpperCase()}
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-surface-card font-headline text-3xl sm:text-4xl font-bold text-accent-lime">
+                      <span className="material-symbols-outlined text-4xl opacity-30 mb-0.5">person</span>
+                      <span>
+                        {inspectedPlayer.name
+                          .split(' ')
+                          .map((n) => n[0])
+                          .join('')
+                          .slice(0, 2)
+                          .toUpperCase()}
+                      </span>
                     </div>
                   )}
                   {inspectedPlayer.isCaptain ? (
-                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-accent-lime text-background uppercase tracking-wider">
+                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-accent-lime text-background uppercase tracking-wider shadow">
                       CAPTAIN
                     </span>
                   ) : inspectedPlayer.isRetained ? (
-                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-blue-500/20 text-blue-400 border border-blue-500/30 uppercase tracking-wider">
+                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-blue-500/20 text-blue-400 border border-blue-500/30 uppercase tracking-wider shadow">
                       RETAINED
                     </span>
                   ) : (
-                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-surface-dark/90 border border-border-slate text-accent-lime uppercase tracking-wider">
+                    <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono font-bold bg-surface-dark/90 border border-border-slate text-accent-lime uppercase tracking-wider shadow">
                       LOT #{inspectedPlayer.lotNumber}
                     </span>
                   )}
@@ -368,37 +481,37 @@ export const TeamsSquads: React.FC = () => {
                       : `Auctioned Athlete • ${inspectedPlayer.pool}`}
                   </span>
 
-                  <h2 className="font-headline text-3xl sm:text-4xl font-extrabold uppercase text-text-warm tracking-tight mt-1 truncate">
+                  <h2 className="font-headline text-2xl sm:text-3xl font-extrabold uppercase text-text-warm tracking-tight mt-0.5 truncate">
                     {inspectedPlayer.name}
                   </h2>
 
-                  <div className="mt-2.5 flex flex-wrap gap-2 items-center justify-center sm:justify-start font-mono text-xs">
-                    <span className="bg-surface-card px-3 py-1 rounded border border-border-slate text-text-warm">
+                  <div className="mt-2 flex flex-wrap gap-2 items-center justify-center sm:justify-start font-mono text-xs">
+                    <span className="bg-surface-card px-2.5 py-1 rounded border border-border-slate text-text-warm">
                       Position: <strong className="text-accent-lime">{inspectedPlayer.role}</strong>
                     </span>
-                    <span className="bg-surface-card px-3 py-1 rounded border border-border-slate text-text-warm">
+                    <span className="bg-surface-card px-2.5 py-1 rounded border border-border-slate text-text-warm">
                       Team: <strong className="text-accent-lime">{inspectedPlayer.winningTeam || selectedTeam.name}</strong>
                     </span>
                   </div>
 
                   {/* Auction specific stats vs Captain / Retained Status */}
                   {!inspectedPlayer.isCaptain && !inspectedPlayer.isRetained ? (
-                    <div className="mt-3 pt-3 border-t border-border-slate/60 flex flex-wrap items-center justify-center sm:justify-start gap-5 font-mono text-xs">
+                    <div className="mt-2.5 pt-2.5 border-t border-border-slate/60 flex flex-wrap items-center justify-center sm:justify-start gap-5 font-mono text-xs">
                       <div>
-                        <span className="text-text-muted block text-[11px]">BASE PRICE</span>
+                        <span className="text-text-muted block text-[10px]">BASE PRICE</span>
                         <span className="font-bold text-text-warm text-sm">
                           ₹{inspectedPlayer.basePrice.toLocaleString('en-IN')}
                         </span>
                       </div>
                       <div>
-                        <span className="text-text-muted block text-[11px]">FINAL SELLING PRICE</span>
+                        <span className="text-text-muted block text-[10px]">FINAL SELLING PRICE</span>
                         <span className="font-bold text-accent-lime text-base">
                           ₹{inspectedPlayer.soldPrice?.toLocaleString('en-IN')}
                         </span>
                       </div>
                     </div>
                   ) : (
-                    <div className="mt-3 pt-3 border-t border-border-slate/60">
+                    <div className="mt-2.5 pt-2.5 border-t border-border-slate/60">
                       <p className="text-xs font-mono text-text-muted">
                         {inspectedPlayer.isCaptain
                           ? 'Team captain — never entered the auction pool. Cost: ₹0 against team purse.'
@@ -408,76 +521,75 @@ export const TeamsSquads: React.FC = () => {
                   )}
                 </div>
               </div>
-            </div>
 
-            {/* Chronological Bid History (Only for auctioned players): Bounded Vertically Scrollable Container */}
-            {!inspectedPlayer.isCaptain && !inspectedPlayer.isRetained && (
-              <div className="flex-1 min-h-0 px-5 sm:px-6 py-2 flex flex-col overflow-hidden">
-                <div className="flex items-center justify-between pb-2 flex-shrink-0">
-                  <h3 className="font-headline text-lg sm:text-xl font-bold uppercase tracking-wider text-text-warm flex items-center gap-2">
-                    <span className="material-symbols-outlined text-accent-lime text-lg">history</span>
-                    Chronological Bid History
-                  </h3>
-                  <span className="font-mono text-xs text-text-muted">
-                    {inspectedPlayer.bidHistory?.length || 0} Recorded Bids
-                  </span>
-                </div>
+              {/* Chronological Bid History (Only for auctioned players) */}
+              {!inspectedPlayer.isCaptain && !inspectedPlayer.isRetained && (
+                <div className="flex flex-col">
+                  <div className="flex items-center justify-between pb-2">
+                    <h3 className="font-headline text-lg font-bold uppercase tracking-wider text-text-warm flex items-center gap-2">
+                      <span className="material-symbols-outlined text-accent-lime text-lg">history</span>
+                      Chronological Bid History
+                    </h3>
+                    <span className="font-mono text-xs text-text-muted">
+                      {inspectedPlayer.bidHistory?.length || 0} Recorded Bids
+                    </span>
+                  </div>
 
-                {/* Bounded Scrollable Container */}
-                <div className="flex-1 min-h-0 max-h-56 sm:max-h-64 overflow-y-auto custom-scrollbar bg-surface-dark border border-border-slate rounded-lg">
-                  {inspectedPlayer.bidHistory && inspectedPlayer.bidHistory.length > 0 ? (
-                    <table className="w-full text-left border-collapse text-sm">
-                      <thead className="sticky top-0 z-10 bg-[#1C2229] border-b border-border-slate">
-                        <tr className="font-headline text-xs text-text-muted uppercase tracking-wider">
-                          <th className="py-2.5 px-4 w-14">#</th>
-                          <th className="py-2.5 px-4">Bidding Team</th>
-                          <th className="py-2.5 px-4">Time</th>
-                          <th className="py-2.5 px-4 text-right">Bid Amount</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-border-slate/40 font-mono text-xs">
-                        {inspectedPlayer.bidHistory.map((bid, idx) => {
-                          const isFinal = idx === inspectedPlayer.bidHistory!.length - 1;
-                          return (
-                            <tr
-                              key={bid.id}
-                              className={`transition-colors ${
-                                isFinal ? 'bg-accent-lime/10 font-bold' : 'hover:bg-card-slate/50'
-                              }`}
-                            >
-                              <td className="py-2.5 px-4 text-text-muted">#{idx + 1}</td>
-                              <td className="py-2.5 px-4 text-text-warm font-sans font-semibold">
-                                {bid.teamName}
-                                {isFinal && (
-                                  <span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-mono bg-accent-lime text-background uppercase">
-                                    Winning Bid
-                                  </span>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-4 text-text-muted">{bid.timestamp}</td>
-                              <td
-                                className={`py-2.5 px-4 text-right font-bold ${
-                                  isFinal ? 'text-accent-lime text-sm' : 'text-text-warm'
+                  <div className="max-h-56 overflow-y-auto custom-scrollbar bg-surface-dark border border-border-slate rounded-lg">
+                    {inspectedPlayer.bidHistory && inspectedPlayer.bidHistory.length > 0 ? (
+                      <table className="w-full text-left border-collapse text-sm">
+                        <thead className="sticky top-0 z-10 bg-[#1C2229] border-b border-border-slate">
+                          <tr className="font-headline text-xs text-text-muted uppercase tracking-wider">
+                            <th className="py-2 px-4 w-14">#</th>
+                            <th className="py-2 px-4">Bidding Team</th>
+                            <th className="py-2 px-4">Time</th>
+                            <th className="py-2 px-4 text-right">Bid Amount</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-border-slate/40 font-mono text-xs">
+                          {inspectedPlayer.bidHistory.map((bid, idx) => {
+                            const isFinal = idx === inspectedPlayer.bidHistory!.length - 1;
+                            return (
+                              <tr
+                                key={bid.id}
+                                className={`transition-colors ${
+                                  isFinal ? 'bg-accent-lime/10 font-bold' : 'hover:bg-card-slate/50'
                                 }`}
                               >
-                                ₹{bid.bidAmount.toLocaleString('en-IN')}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  ) : (
-                    <div className="p-4 text-center font-mono text-xs text-text-muted">
-                      Opening lot concluded at base price (₹{inspectedPlayer.basePrice.toLocaleString('en-IN')}).
-                    </div>
-                  )}
+                                <td className="py-2 px-4 text-text-muted">#{idx + 1}</td>
+                                <td className="py-2 px-4 text-text-warm font-sans font-semibold">
+                                  {bid.teamName}
+                                  {isFinal && (
+                                    <span className="ml-2 px-1.5 py-0.5 rounded text-[10px] font-mono bg-accent-lime text-background uppercase">
+                                      Winning Bid
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="py-2 px-4 text-text-muted">{bid.timestamp}</td>
+                                <td
+                                  className={`py-2 px-4 text-right font-bold ${
+                                    isFinal ? 'text-accent-lime text-sm' : 'text-text-warm'
+                                  }`}
+                                >
+                                  ₹{bid.bidAmount.toLocaleString('en-IN')}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    ) : (
+                      <div className="p-4 text-center font-mono text-xs text-text-muted">
+                        Opening lot concluded at base price (₹{inspectedPlayer.basePrice.toLocaleString('en-IN')}).
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
 
             {/* Modal Actions Footer: Fixed at bottom */}
-            <div className="flex-shrink-0 flex items-center justify-end px-5 sm:px-6 py-4 border-t border-border-slate bg-surface-card">
+            <div className="flex-shrink-0 flex items-center justify-end px-5 py-3 border-t border-border-slate bg-surface-card">
               <button
                 type="button"
                 onClick={() => setInspectedPlayer(null)}
@@ -486,9 +598,9 @@ export const TeamsSquads: React.FC = () => {
                 Close Dossier
               </button>
             </div>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </Modal>
     </main>
   );
 };

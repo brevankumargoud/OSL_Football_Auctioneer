@@ -4,6 +4,7 @@ import { AuctionProvider } from './context/AuctionContext';
 import { AuthProvider } from './context/AuthContext';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AuthenticatedLayout } from './components/AuthenticatedLayout';
+import { ScrollToTop } from './components/ScrollToTop';
 import { AuctionDashboard } from './screens/AuctionDashboard';
 import { LiveAuctionRoom } from './screens/LiveAuctionRoom';
 import { TeamsSquads } from './screens/TeamsSquads';
@@ -16,6 +17,7 @@ export const App: React.FC = () => {
     <AuthProvider>
       <AuctionProvider>
         <Router>
+          <ScrollToTop />
           <Routes>
             {/* The ONLY Public Route: Standalone login without application shell */}
             <Route path="/login" element={<LoginPage />} />
