@@ -244,7 +244,7 @@ export const LoginPage: React.FC = () => {
           {!isConfigured && (
             <div
               role="alert"
-              className="mb-6 bg-amber-500/10 border border-amber-500/40 rounded-xl p-4 text-left animate-page-fade"
+              className="mb-6 bg-amber-500/10 border border-amber-500/40 rounded-xl p-4 text-left"
             >
               <div className="flex items-start gap-3">
                 <span className="material-symbols-outlined text-amber-accent shrink-0 mt-0.5">cloud_off</span>
@@ -264,7 +264,7 @@ export const LoginPage: React.FC = () => {
           {errorMessage && (
             <div
               role="alert"
-              className="mb-6 bg-red-500/10 border border-red-500/40 rounded-xl p-4 flex items-start gap-3 text-red-300 text-xs font-sans leading-relaxed animate-page-fade shadow-lg"
+              className="mb-6 bg-red-500/10 border border-red-500/40 rounded-xl p-4 flex items-start gap-3 text-red-300 text-xs font-sans leading-relaxed shadow-lg"
             >
               <span className="material-symbols-outlined text-red-400 text-lg shrink-0 mt-0.5">error</span>
               <div className="flex-1">

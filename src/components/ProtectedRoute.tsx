@@ -46,7 +46,7 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
   if ((requireAdmin && !isAdmin) || status === 'authenticated_non_admin') {
     return (
       <div className="min-h-screen bg-[#101418] text-[#F4F5F0] flex flex-col items-center justify-center px-4 py-12">
-        <div className="bg-surface-card border border-red-500/40 rounded-2xl p-8 max-w-xl w-full shadow-2xl text-center flex flex-col items-center animate-page-fade">
+        <div className="bg-surface-card border border-red-500/40 rounded-2xl p-8 max-w-xl w-full shadow-2xl text-center flex flex-col items-center">
           <div className="w-16 h-16 rounded-2xl bg-red-500/10 border border-red-500/30 flex items-center justify-center text-red-400 mb-6">
             <span className="material-symbols-outlined text-3xl">gpp_bad</span>
           </div>
