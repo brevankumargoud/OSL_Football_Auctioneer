@@ -1,18 +1,24 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { sanitizeUserFacingError } from '../utils/errorMessages.ts';
 import {
   handleGetActiveSession,
   handleStartSession,
   handlePauseSession,
   handleResumeSession,
+  handleStopSession,
   handleTransitionStage,
   handleGetSetupSettings,
   handleUpdateSetupSettings,
+  handleCreateAndStartNewSession,
+  handleResetEntireAuctionData,
 } from './routes/sessionRoutes.ts';
 import {
   handleGetTeamPurseBalances,
   handleGetSquadMembers,
   handleGetTeams,
   handleUpdateTeam,
+  handleAddRetainedPlayer,
+  handleRemoveRetainedPlayer,
 } from './routes/teamRoutes.ts';
 import {
   handleDrawNextPlayer,
@@ -27,6 +33,7 @@ import {
   handleCreatePlayer,
   handleUpdatePlayer,
   handleDeletePlayer,
+  handleEmergencyRemoveStagedPlayers,
 } from './routes/playerRoutes.ts';
 import {
   handleGetPoolConfigurations,
@@ -94,7 +101,17 @@ function sendResponse(
   origin?: string,
   headers: Record<string, string> = {}
 ) {
-  const payload = JSON.stringify(data);
+  let normalizedData = data;
+  if (statusCode >= 400 && data && typeof data === 'object' && typeof data.error === 'string') {
+    const rawMsg = data.error;
+    const friendlyMsg = sanitizeUserFacingError(rawMsg);
+    if (friendlyMsg !== rawMsg) {
+      console.warn(`[OSL API Sanitized Error ${statusCode}]`, rawMsg);
+      normalizedData = { ...data, error: friendlyMsg };
+    }
+  }
+
+  const payload = JSON.stringify(normalizedData);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
     'Content-Length': Buffer.byteLength(payload),
@@ -257,6 +274,37 @@ export async function handleApiRequest(
       return;
     }
 
+    // 12b. Add Retained Player route: POST /api/teams/:id/retained
+    const addRetainedMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/retained$/);
+    if (addRetainedMatch && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleAddRetainedPlayer(addRetainedMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 12c. Remove Retained Player route: DELETE /api/teams/:id/retained/:playerId?sessionId=<UUID>
+    const removeRetainedMatch = pathname.match(
+      /^\/api\/teams\/([0-9a-fA-F-]+)\/retained\/([0-9a-fA-F-]+)$/
+    );
+    if (removeRetainedMatch && method === 'DELETE') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleRemoveRetainedPlayer(
+        removeRetainedMatch[1],
+        removeRetainedMatch[2],
+        sessionId,
+        authHeader
+      );
+      reply(result.status, result.body);
+      return;
+    }
+
     // 13. Lot History & Unsold Queue route: GET /api/lots/history?sessionId=<UUID>
     if (pathname === '/api/lots/history' && method === 'GET') {
       const sessionId = reqUrl.searchParams.get('sessionId');
@@ -268,7 +316,8 @@ export async function handleApiRequest(
     // 14. Players Catalog routes: GET /api/players, POST /api/players, PATCH/DELETE /api/players/:id
     if (pathname === '/api/players' && method === 'GET') {
       const sessionId = reqUrl.searchParams.get('sessionId');
-      const result = await handleGetPlayers(sessionId);
+      const scope = reqUrl.searchParams.get('scope');
+      const result = await handleGetPlayers(sessionId, scope, authHeader);
       reply(result.status, result.body);
       return;
     }
@@ -282,6 +331,12 @@ export async function handleApiRequest(
         return;
       }
       const result = await handleCreatePlayer(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/players/emergency-reset' && method === 'POST') {
+      const result = await handleEmergencyRemoveStagedPlayers(authHeader);
       reply(result.status, result.body);
       return;
     }
@@ -330,6 +385,25 @@ export async function handleApiRequest(
     }
 
     // 16. Session Lifecycle & Stage Transition routes
+    if (pathname === '/api/sessions/new' && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleCreateAndStartNewSession(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/sessions/reset-all' && method === 'POST') {
+      const result = await handleResetEntireAuctionData(authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
     const startSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/start$/);
     if (startSessionMatch && method === 'POST') {
       const result = await handleStartSession(startSessionMatch[1], authHeader);
@@ -347,6 +421,13 @@ export async function handleApiRequest(
     const resumeSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/resume$/);
     if (resumeSessionMatch && method === 'POST') {
       const result = await handleResumeSession(resumeSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    const stopSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/stop$/);
+    if (stopSessionMatch && method === 'POST') {
+      const result = await handleStopSession(stopSessionMatch[1], authHeader);
       reply(result.status, result.body);
       return;
     }

@@ -4,6 +4,60 @@ import { verifyUserAuth } from '../auth.ts';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+async function findStagingNameConflict(
+  client: any,
+  candidateName: string,
+  excludeStagingId?: string
+): Promise<string | null> {
+  const normalized = candidateName.trim().toLowerCase();
+
+  const [stagedRes, teamsRes, retainedRes] = await Promise.all([
+    client.from('staging_players').select('id, name'),
+    client.from('teams').select('id, name, captain_name'),
+    client
+      .from('players')
+      .select('id, name')
+      .eq('is_retained', true)
+      .order('created_at', { ascending: false })
+      .limit(50),
+  ]);
+
+  if (!stagedRes.error && Array.isArray(stagedRes.data)) {
+    const dup = stagedRes.data.find(
+      (p: any) =>
+        p.id !== excludeStagingId &&
+        typeof p.name === 'string' &&
+        p.name.trim().toLowerCase() === normalized
+    );
+    if (dup) {
+      return `A player named "${candidateName.trim()}" already exists in the staged roster. Please enter a unique name.`;
+    }
+  }
+
+  if (!teamsRes.error && Array.isArray(teamsRes.data)) {
+    const capDup = teamsRes.data.find(
+      (t: any) =>
+        typeof t.captain_name === 'string' &&
+        t.captain_name.trim().toLowerCase() === normalized
+    );
+    if (capDup) {
+      return `"${candidateName.trim()}" is already assigned as the Captain of ${capDup.name}. Please enter a unique player name.`;
+    }
+  }
+
+  if (!retainedRes.error && Array.isArray(retainedRes.data)) {
+    const retDup = retainedRes.data.find(
+      (p: any) =>
+        typeof p.name === 'string' && p.name.trim().toLowerCase() === normalized
+    );
+    if (retDup) {
+      return `"${candidateName.trim()}" is already registered as a Retained Player. Please enter a unique player name.`;
+    }
+  }
+
+  return null;
+}
+
 const createPlayerSchema = z.object({
   name: z.string().trim().min(1, 'Player name is required.'),
   role: z.enum(['Forward', 'Midfielder', 'Defender', 'Goalkeeper'] as const),
@@ -45,7 +99,9 @@ const updatePlayerSchema = z.object({
  * Retrieves all players from PostgreSQL, enriched with session lot/squad status and pool base prices when sessionId is provided.
  */
 export async function handleGetPlayers(
-  sessionId?: string | null
+  sessionId?: string | null,
+  scope?: string | null,
+  authHeader?: string | null
 ): Promise<{ status: number; body: any }> {
   if (sessionId && !uuidRegex.test(sessionId)) {
     return {
@@ -55,6 +111,68 @@ export async function handleGetPlayers(
   }
 
   try {
+    const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
+    const readClient = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+
+    const poolBasePrices: Record<string, number> = {
+      'Pool A': 8000,
+      'Pool B': 4000,
+    };
+
+    if (sessionId) {
+      const { data: configsData, error: configsErr } = await readClient
+        .from('pool_configurations')
+        .select('pool_name, base_price')
+        .eq('session_id', sessionId);
+
+      if (!configsErr && Array.isArray(configsData)) {
+        for (const cfg of configsData) {
+          if (cfg.pool_name === 'Pool A' || cfg.pool_name === 'Pool B') {
+            poolBasePrices[cfg.pool_name] = Number(cfg.base_price);
+          }
+        }
+      }
+    }
+
+    // Staging scope: returns reusable Auction Setup roster from public.staging_players
+    if (scope === 'staging') {
+      const { data: staged, error: stagedErr } = await readClient
+        .from('staging_players')
+        .select('*')
+        .order('created_at', { ascending: true })
+        .order('name', { ascending: true });
+
+      if (stagedErr) {
+        return {
+          status: 500,
+          body: { error: `Database error querying staging players: ${stagedErr.message}` },
+        };
+      }
+
+      const mappedStaging = (staged || []).map((p: any, idx: number) => ({
+        id: p.id,
+        lotNumber: idx + 1,
+        name: p.name,
+        role: p.role,
+        roleDetail: p.role_detail || p.role,
+        pool: p.pool,
+        basePrice: poolBasePrices[p.pool] ?? 4000,
+        dept: p.dept || undefined,
+        photoUrl: p.photo_url || undefined,
+        photoPath: p.photo_path || undefined,
+        status: 'available' as const,
+        isCaptain: false,
+        isRetained: false,
+        hasProtectedHistory: false,
+        notes: p.notes || undefined,
+      }));
+
+      return {
+        status: 200,
+        body: { players: mappedStaging },
+      };
+    }
+
     const { data: players, error: playersErr } = await serverSupabase
       .from('players')
       .select('*')
@@ -68,20 +186,11 @@ export async function handleGetPlayers(
       };
     }
 
-    const poolBasePrices: Record<string, number> = {
-      'Pool A': 8000,
-      'Pool B': 4000,
-    };
-
     const lotByPlayerId = new Map<string, any>();
     const squadByPlayerId = new Map<string, any>();
 
     if (sessionId) {
-      const [configsRes, lotsRes, squadsRes] = await Promise.all([
-        serverSupabase
-          .from('pool_configurations')
-          .select('pool_name, base_price')
-          .eq('session_id', sessionId),
+      const [lotsRes, squadsRes] = await Promise.all([
         serverSupabase
           .from('auction_lots')
           .select(`
@@ -104,17 +213,10 @@ export async function handleGetPlayers(
           .eq('session_id', sessionId),
       ]);
 
-      if (!configsRes.error && Array.isArray(configsRes.data)) {
-        for (const cfg of configsRes.data) {
-          if (cfg.pool_name === 'Pool A' || cfg.pool_name === 'Pool B') {
-            poolBasePrices[cfg.pool_name] = Number(cfg.base_price);
-          }
-        }
-      }
-
       if (!lotsRes.error && Array.isArray(lotsRes.data)) {
         for (const lot of lotsRes.data) {
-          // Keep the latest lot per player (ordered by lot_number DESC)
+          // Ignore cancelled lots from terminated sessions; keep latest meaningful lot
+          if (lot.outcome === 'cancelled') continue;
           if (!lotByPlayerId.has(lot.player_id)) {
             lotByPlayerId.set(lot.player_id, lot);
           }
@@ -128,7 +230,16 @@ export async function handleGetPlayers(
       }
     }
 
-    const mapped = (players || []).map((p: any, idx: number) => {
+    const sessionScopedPlayers = sessionId
+      ? (players || []).filter(
+          (p: any) =>
+            p.session_id === sessionId ||
+            squadByPlayerId.has(p.id) ||
+            lotByPlayerId.has(p.id)
+        )
+      : players || [];
+
+    const mapped = sessionScopedPlayers.map((p: any, idx: number) => {
       const latestLot = lotByPlayerId.get(p.id);
       const squadEntry = squadByPlayerId.get(p.id);
 
@@ -163,6 +274,12 @@ export async function handleGetPlayers(
         teamId: squadEntry?.team_id || latestLot?.winning_team_id || undefined,
         isCaptain: Boolean(p.is_captain),
         isRetained: Boolean(p.is_retained),
+        hasProtectedHistory: Boolean(
+          p.is_captain ||
+            p.is_retained ||
+            squadEntry ||
+            (latestLot && ['active', 'sold', 'unsold'].includes(latestLot.outcome))
+        ),
         notes: p.notes || undefined,
       };
     });
@@ -209,22 +326,17 @@ export async function handleCreatePlayer(
   const client = getAuthenticatedServerSupabase(token);
 
   try {
-    // Check case-insensitive trimmed duplicate name
-    const { data: existing } = await client
-      .from('players')
-      .select('id, name')
-      .ilike('name', data.name)
-      .limit(1);
-
-    if (existing && existing.length > 0 && existing[0].name.trim().toLowerCase() === data.name.toLowerCase()) {
+    // Prevent duplicate names across staged players, team captains, and retained players
+    const conflictMsg = await findStagingNameConflict(client, data.name);
+    if (conflictMsg) {
       return {
         status: 409,
-        body: { error: `A player named "${data.name}" already exists in the catalog.` },
+        body: { error: conflictMsg },
       };
     }
 
     const { data: inserted, error: insertErr } = await client
-      .from('players')
+      .from('staging_players')
       .insert({
         name: data.name,
         role: data.role,
@@ -233,8 +345,6 @@ export async function handleCreatePlayer(
         dept: data.dept || null,
         photo_url: data.photoUrl || null,
         photo_path: data.photoPath || null,
-        is_captain: data.isCaptain ?? false,
-        is_retained: data.isRetained ?? false,
         notes: data.notes || null,
       })
       .select()
@@ -302,19 +412,12 @@ export async function handleUpdatePlayer(
   const client = getAuthenticatedServerSupabase(token);
 
   try {
-    // Reject pool changes if player is currently on the active auction block
-    if (data.pool) {
-      const { data: activeLots } = await client
-        .from('auction_lots')
-        .select('id')
-        .eq('player_id', playerId)
-        .eq('outcome', 'active')
-        .limit(1);
-
-      if (activeLots && activeLots.length > 0) {
+    if (data.name !== undefined) {
+      const conflictMsg = await findStagingNameConflict(client, data.name, playerId);
+      if (conflictMsg) {
         return {
           status: 409,
-          body: { error: 'Cannot change pool while this player is currently on the active auction block.' },
+          body: { error: conflictMsg },
         };
       }
     }
@@ -332,7 +435,7 @@ export async function handleUpdatePlayer(
     if (data.notes !== undefined) updatePayload.notes = data.notes;
 
     const { data: updated, error: updateErr } = await client
-      .from('players')
+      .from('staging_players')
       .update(updatePayload)
       .eq('id', playerId)
       .select()
@@ -386,66 +489,110 @@ export async function handleDeletePlayer(
   const client = getAuthenticatedServerSupabase(token);
 
   try {
-    const { data: player, error: fetchErr } = await client
-      .from('players')
-      .select('id, name, is_captain, is_retained')
+    const { data: stagedPlayer, error: fetchErr } = await client
+      .from('staging_players')
+      .select('id, name, photo_path')
       .eq('id', playerId)
       .single();
 
-    if (fetchErr || !player) {
-      return { status: 404, body: { error: 'Player not found.' } };
+    if (fetchErr || !stagedPlayer) {
+      return { status: 404, body: { error: 'Staged player not found.' } };
     }
 
-    if (player.is_captain || player.is_retained) {
-      return {
-        status: 409,
-        body: {
-          error: `Cannot delete "${player.name}": Captains and retained players are protected franchise assets.`,
-        },
-      };
-    }
-
-    const [lotsRes, squadRes] = await Promise.all([
-      client.from('auction_lots').select('id').eq('player_id', playerId).limit(1),
-      client.from('team_squad_members').select('id').eq('player_id', playerId).limit(1),
-    ]);
-
-    if (lotsRes.data && lotsRes.data.length > 0) {
-      return {
-        status: 409,
-        body: {
-          error: `Cannot delete "${player.name}": Player has existing auction lot history.`,
-        },
-      };
-    }
-
-    if (squadRes.data && squadRes.data.length > 0) {
-      return {
-        status: 409,
-        body: {
-          error: `Cannot delete "${player.name}": Player is already assigned to a team squad.`,
-        },
-      };
-    }
-
-    const { error: deleteErr } = await client.from('players').delete().eq('id', playerId);
+    const { error: deleteErr } = await client
+      .from('staging_players')
+      .delete()
+      .eq('id', playerId);
 
     if (deleteErr) {
       return {
         status: 400,
-        body: { error: deleteErr.message || 'Failed to delete player.' },
+        body: { error: deleteErr.message || 'Failed to delete staged player.' },
       };
+    }
+
+    // Only delete Storage object if no historical session player still references this photo_path
+    let deletablePhotoPath: string | null = stagedPlayer.photo_path || null;
+    if (deletablePhotoPath) {
+      const { data: refPlayers } = await client
+        .from('players')
+        .select('id')
+        .eq('photo_path', deletablePhotoPath)
+        .limit(1);
+
+      if (refPlayers && refPlayers.length > 0) {
+        deletablePhotoPath = null;
+      }
     }
 
     return {
       status: 200,
-      body: { status: 'success', deletedId: playerId },
+      body: {
+        status: 'success',
+        deletedId: playerId,
+        deletedPhotoPath: deletablePhotoPath,
+      },
     };
   } catch (err: any) {
     console.error('[PlayerRoutes] Unexpected error in handleDeletePlayer:', err);
     return {
       status: 500,
       body: { error: err.message || 'Internal server error deleting player.' },
+    };
+  }
+}
+
+/**
+ * POST /api/players/emergency-reset
+ * Administrator-protected endpoint to safely delete all eligible staged auction players
+ * while preserving captains, retained players, and any player with historical lots/squad records.
+ */
+export async function handleEmergencyRemoveStagedPlayers(
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required.' },
+    };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_emergency_remove_staged_players');
+
+    if (error) {
+      const msg = error.message || 'Failed to remove staged players.';
+      const status = msg.includes('Access Denied')
+        ? 403
+        : msg.includes('Conflict')
+        ? 409
+        : 400;
+      return { status, body: { error: msg } };
+    }
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        deletedCount: Number(data?.deleted_count ?? 0),
+        preservedProtectedCount: Number(data?.preserved_protected_count ?? 0),
+        deletedPhotoPaths: Array.isArray(data?.deleted_photo_paths)
+          ? data.deleted_photo_paths
+          : [],
+      },
+    };
+  } catch (err: any) {
+    console.error('[PlayerRoutes] Unexpected error in handleEmergencyRemoveStagedPlayers:', err);
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error removing staged players.' },
     };
   }
 }

@@ -6,7 +6,14 @@ import type { DbAuctionSession } from '../../types/database.ts';
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const transitionStageSchema = z.object({
-  nextStage: z.enum(['pool_a', 'pool_b', 'unsold_final', 'concluded'] as const),
+  nextStage: z.enum([
+    'pool_a',
+    'pool_a_unsold',
+    'pool_b',
+    'pool_b_unsold',
+    'unsold_final',
+    'concluded',
+  ] as const),
 });
 
 const updateInitialPurseSchema = z.object({
@@ -100,7 +107,7 @@ export async function handleGetActiveSession(): Promise<{ status: number; body: 
 
 async function executeSessionLifecycleRpc(
   sessionId: string,
-  rpcName: 'osl_start_session' | 'osl_pause_session' | 'osl_resume_session',
+  rpcName: 'osl_start_session' | 'osl_pause_session' | 'osl_resume_session' | 'osl_stop_session',
   authHeader?: string | null
 ): Promise<{ status: number; body: any }> {
   const auth = await verifyUserAuth(authHeader);
@@ -159,6 +166,10 @@ export function handlePauseSession(sessionId: string, authHeader?: string | null
 
 export function handleResumeSession(sessionId: string, authHeader?: string | null) {
   return executeSessionLifecycleRpc(sessionId, 'osl_resume_session', authHeader);
+}
+
+export function handleStopSession(sessionId: string, authHeader?: string | null) {
+  return executeSessionLifecycleRpc(sessionId, 'osl_stop_session', authHeader);
 }
 
 export async function handleTransitionStage(
@@ -316,5 +327,171 @@ export async function handleUpdateSetupSettings(
   } catch (err: any) {
     console.error('[SessionRoutes] Unexpected error in handleUpdateSetupSettings:', err);
     return { status: 500, body: { error: err.message || 'Internal server error.' } };
+  }
+}
+
+/**
+ * POST /api/sessions/new
+ * Atomically terminates any previous non-completed session (preserving all historical records),
+ * creates a fresh live session with the global initial_purse_per_team snapshot,
+ * and carries over pool configurations, captains, and retained players.
+ */
+export async function handleCreateAndStartNewSession(
+  rawBody: any,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: 'Forbidden: Administrator privileges required.' } };
+  }
+
+  const title = typeof rawBody?.title === 'string' ? rawBody.title.trim() : null;
+  const seasonLabel =
+    typeof rawBody?.seasonLabel === 'string' ? rawBody.seasonLabel.trim() : null;
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_create_and_start_session', {
+      p_title: title || null,
+      p_season_label: seasonLabel || null,
+    });
+
+    if (error) {
+      const msg = error.message || 'Failed to create and start new auction session.';
+      const status = msg.includes('Access Denied') ? 403 : 400;
+      return { status, body: { error: msg } };
+    }
+
+    const newSessionId = data?.session_id;
+    let newSession = null;
+    if (newSessionId) {
+      const { data: sessRow } = await client
+        .from('auction_sessions')
+        .select('*')
+        .eq('id', newSessionId)
+        .single();
+      newSession = sessRow || null;
+    }
+
+    return {
+      status: 201,
+      body: {
+        status: 'success',
+        result: data,
+        session: newSession,
+      },
+    };
+  } catch (err: any) {
+    console.error('[SessionRoutes] Unexpected error in handleCreateAndStartNewSession:', err);
+    return { status: 500, body: { error: err.message || 'Internal server error.' } };
+  }
+}
+
+/**
+ * POST /api/sessions/reset-all
+ * Complete Auction Data Wipe (Fresh Auction Day Reset).
+ * Atomically wipes all auction data in PostgreSQL, cleans up all player photos
+ * from the `player-photos` Storage bucket, and verifies both DB and Storage succeed.
+ */
+export async function handleResetEntireAuctionData(
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: 'Forbidden: Administrator privileges required.' } };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_reset_entire_auction_data');
+    if (error) {
+      const msg = error.message || 'Failed to reset auction data.';
+      const status = msg.includes('Access Denied') ? 403 : 400;
+      return { status, body: { error: msg } };
+    }
+
+    const freshSessionId = data?.fresh_session_id || null;
+    const dbPhotoPaths: string[] = Array.isArray(data?.deleted_photo_paths)
+      ? data.deleted_photo_paths.filter((p: any) => typeof p === 'string' && p.trim().length > 0)
+      : [];
+
+    // Also scan `player-photos` under `players/` for any orphaned uploads
+    const storageClient = serverSupabase.storage.from('player-photos');
+    const allPaths = new Set<string>(dbPhotoPaths);
+    const storageErrors: string[] = [];
+
+    const collectFolderFiles = async (prefix: string) => {
+      const { data: entries, error: listErr } = await storageClient.list(prefix, { limit: 1000 });
+      if (listErr) {
+        storageErrors.push(`list(${prefix}): ${listErr.message}`);
+        return;
+      }
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries) {
+        if (!entry.name) continue;
+        const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.id === null) {
+          await collectFolderFiles(fullPath);
+        } else {
+          allPaths.add(fullPath);
+        }
+      }
+    };
+
+    await collectFolderFiles('players');
+
+    const pathsToDelete = Array.from(allPaths);
+    const failedPaths: string[] = [];
+
+    for (let i = 0; i < pathsToDelete.length; i += 100) {
+      const batch = pathsToDelete.slice(i, i + 100);
+      const { error: removeErr } = await storageClient.remove(batch);
+      if (removeErr) {
+        // Fallback: retry with authenticated admin client in case serverSupabase lacks service role
+        const { error: adminRemoveErr } = await client.storage
+          .from('player-photos')
+          .remove(batch);
+        if (adminRemoveErr) {
+          storageErrors.push(adminRemoveErr.message);
+          failedPaths.push(...batch);
+        }
+      }
+    }
+
+    if (failedPaths.length > 0 || storageErrors.length > 0) {
+      return {
+        status: 500,
+        body: {
+          error: `Database reset completed, but Storage photo cleanup was incomplete: ${storageErrors.join('; ')}`,
+          storageCleanupComplete: false,
+          freshSessionId,
+          failedPhotoPaths: failedPaths,
+        },
+      };
+    }
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        freshSessionId,
+        teamsResetCount: Number(data?.teams_reset_count ?? 5),
+        deletedPhotoCount: pathsToDelete.length,
+        storageCleanupComplete: true,
+      },
+    };
+  } catch (err: any) {
+    console.error('[SessionRoutes] Unexpected error in handleResetEntireAuctionData:', err);
+    return { status: 500, body: { error: err.message || 'Internal server error resetting auction data.' } };
   }
 }

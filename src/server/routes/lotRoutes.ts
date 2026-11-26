@@ -354,11 +354,20 @@ export async function handleGetLotHistory(
             name,
             role,
             role_detail,
-            pool
+            pool,
+            photo_url,
+            photo_path
           ),
           winning_team:teams!auction_lots_winning_team_id_fkey (
             id,
             name
+          ),
+          bids:bids (
+            id,
+            bid_sequence,
+            bid_amount,
+            placed_at,
+            team:teams (name)
           )
         `)
         .eq('session_id', sessionId)
@@ -380,36 +389,69 @@ export async function handleGetLotHistory(
 
     const allSettled = lotsRes.data || [];
     const squadPlayerIds = new Set((squadsRes.data || []).map((s: any) => s.player_id));
-    const finalRoundPlayerIds = new Set(
+    const poolARound2Ids = new Set(
       allSettled
-        .filter((l: any) => l.pool_at_draw === 'Unsold Final')
+        .filter((l: any) => l.pool_at_draw === 'Pool A Unsold' || l.pool_at_draw === 'Unsold Final')
+        .map((l: any) => l.player_id)
+    );
+    const poolBRound2Ids = new Set(
+      allSettled
+        .filter((l: any) => l.pool_at_draw === 'Pool B Unsold' || l.pool_at_draw === 'Unsold Final')
         .map((l: any) => l.player_id)
     );
 
-    // Derive authoritative FIFO unsold queue matching osl_draw_next_player logic
-    const unsoldQueue = allSettled
+    const poolAUnsoldQueue = allSettled
       .filter(
         (l: any) =>
-          (l.pool_at_draw === 'Pool A' || l.pool_at_draw === 'Pool B') &&
+          l.pool_at_draw === 'Pool A' &&
           l.outcome === 'unsold' &&
-          !finalRoundPlayerIds.has(l.player_id) &&
+          !poolARound2Ids.has(l.player_id) &&
           !squadPlayerIds.has(l.player_id)
       )
       .sort((a: any, b: any) => (a.unsold_order || 0) - (b.unsold_order || 0))
       .map((l: any) => l.player_id);
 
+    const poolBUnsoldQueue = allSettled
+      .filter(
+        (l: any) =>
+          l.pool_at_draw === 'Pool B' &&
+          l.outcome === 'unsold' &&
+          !poolBRound2Ids.has(l.player_id) &&
+          !squadPlayerIds.has(l.player_id)
+      )
+      .sort((a: any, b: any) => (a.unsold_order || 0) - (b.unsold_order || 0))
+      .map((l: any) => l.player_id);
+
+    const unsoldQueue = [...poolAUnsoldQueue, ...poolBUnsoldQueue];
+
     const history = allSettled.map((l: any) => {
       const settledDate = l.settled_at ? new Date(l.settled_at) : new Date(l.drawn_at);
+      const bids = Array.isArray(l.bids)
+        ? l.bids
+            .sort((a: any, b: any) => (a.bid_sequence || 0) - (b.bid_sequence || 0))
+            .map((b: any) => ({
+              id: b.id,
+              bidAmount: Number(b.bid_amount),
+              teamName: b.team?.name || 'Unknown Team',
+              timestamp: new Date(b.placed_at).toLocaleTimeString('en-IN', { hour12: false }),
+            }))
+        : [];
+
       return {
         id: l.id,
         lotNumber: l.lot_number,
         playerId: l.player_id,
         playerName: l.player?.name || 'Unknown Player',
         role: l.player?.role || 'Midfielder',
+        roleDetail: l.player?.role_detail || undefined,
         pool: l.pool_at_draw === 'Unsold Final' ? 'Final Unsold' : l.pool_at_draw,
         outcome: l.outcome as 'sold' | 'unsold',
+        basePrice: Number(l.base_price),
         winningTeam: l.winning_team?.name || undefined,
         finalPrice: l.final_price != null ? Number(l.final_price) : undefined,
+        photoUrl: l.player?.photo_url || undefined,
+        photoPath: l.player?.photo_path || null,
+        bids,
         time: settledDate.toLocaleTimeString('en-IN', { hour12: false }),
         settledAt: l.settled_at || l.drawn_at,
         finalizedAt: settledDate.getTime(),
@@ -418,7 +460,7 @@ export async function handleGetLotHistory(
 
     return {
       status: 200,
-      body: { history, unsoldQueue },
+      body: { history, unsoldQueue, poolAUnsoldQueue, poolBUnsoldQueue },
     };
   } catch (err: any) {
     console.error('[LotRoutes] Unexpected error in handleGetLotHistory:', err);
