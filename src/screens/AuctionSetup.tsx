@@ -1,10 +1,48 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
-import { PlayerPool, PlayerRole } from '../types';
+import { useAuth } from '../context/AuthContext';
+import { Player, PlayerPool, PlayerRole, Team } from '../types';
+import { teamService } from '../lib/teamService';
+import { uploadPlayerPhoto, deletePlayerPhoto } from '../lib/storageService';
+import { Modal } from '../components/Modal';
+import { PlayerPhotoField } from '../components/PlayerPhotoField';
+import { sanitizeUserFacingError } from '../utils/errorMessages';
+
+function deriveTeamShortCode(teamName: string, fallback: string): string {
+  const cleaned = teamName.trim();
+  if (!cleaned || /^team\s*\d+$/i.test(cleaned)) {
+    return fallback;
+  }
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length >= 2) {
+    return words
+      .map((w) => w.replace(/[^a-zA-Z0-9]/g, '')[0] || '')
+      .join('')
+      .slice(0, 4)
+      .toUpperCase() || fallback;
+  }
+  return words[0].replace(/[^a-zA-Z0-9]/g, '').slice(0, 3).toUpperCase() || fallback;
+}
 
 export const AuctionSetup: React.FC = () => {
-  const { state, dispatch } = useAuction();
+  const {
+    state,
+    activeSession,
+    stagingPlayers,
+    retainedPlayers,
+    poolConfigs,
+    setupInitialPurse,
+    createPlayer,
+    updatePlayer,
+    deletePlayer,
+    updatePoolConfigurations,
+    createAndStartNewSession,
+    emergencyRemoveStagedPlayers,
+    updateSessionInitialPurse,
+    refreshData,
+  } = useAuction();
+  const { isAdmin, session } = useAuth();
   const navigate = useNavigate();
 
   const [poolAPriceInput, setPoolAPriceInput] = useState(
@@ -13,64 +51,441 @@ export const AuctionSetup: React.FC = () => {
   const [poolBPriceInput, setPoolBPriceInput] = useState(
     state.poolBBasePrice.toLocaleString('en-IN')
   );
+  const [isSavingPools, setIsSavingPools] = useState(false);
+  const [isStartingSession, setIsStartingSession] = useState(false);
+  const [isSavingPlayer, setIsSavingPlayer] = useState(false);
+  const [showEmergencyResetModal, setShowEmergencyResetModal] = useState(false);
+  const [isEmergencyResetting, setIsEmergencyResetting] = useState(false);
+  const [sessionTitleInput, setSessionTitleInput] = useState(
+    activeSession?.status === 'draft' && activeSession?.title
+      ? activeSession.title
+      : ''
+  );
+  const [deletingPlayer, setDeletingPlayer] = useState<Player | null>(null);
+  const [isDeletingPlayer, setIsDeletingPlayer] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
   const [playerFilter, setPlayerFilter] = useState<'All' | 'Pool A' | 'Pool B'>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [showStartModal, setShowStartModal] = useState(false);
   const [showAddPlayerModal, setShowAddPlayerModal] = useState(false);
+  const [editingPlayer, setEditingPlayer] = useState<Player | null>(null);
+  const [editPlayerName, setEditPlayerName] = useState('');
+  const [editPlayerRole, setEditPlayerRole] = useState<PlayerRole>('Forward');
+  const [editPlayerPool, setEditPlayerPool] = useState<PlayerPool>('Pool A');
+  const [editPlayerPhotoFile, setEditPlayerPhotoFile] = useState<File | null>(null);
+  const [editPlayerPhotoPreview, setEditPlayerPhotoPreview] = useState<string | null>(null);
+  const [playerModalError, setPlayerModalError] = useState<string | null>(null);
 
-  // Close modals on Escape key
+  // Team editing modal state
+  const [editingTeam, setEditingTeam] = useState<Team | null>(null);
+  const [editTeamName, setEditTeamName] = useState('');
+  const [editCaptainName, setEditCaptainName] = useState('');
+  const [editCaptainRole, setEditCaptainRole] = useState<PlayerRole>('Forward');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [isSavingTeam, setIsSavingTeam] = useState(false);
+  const [successToast, setSuccessToast] = useState<string | null>(null);
+
+  // Global Initial Purse Per Team state (always editable; applies to next session without affecting live auction)
+  const [globalPurseInput, setGlobalPurseInput] = useState(
+    setupInitialPurse.toLocaleString('en-IN')
+  );
+  const [isSavingGlobalPurse, setIsSavingGlobalPurse] = useState(false);
+
+  const showToast = (msg: string) => {
+    setSuccessToast(msg);
+    setTimeout(() => setSuccessToast(null), 3500);
+  };
+
+  // Sync pool price and global purse inputs when DB values hydrate
   useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setShowStartModal(false);
-        setShowAddPlayerModal(false);
+    setPoolAPriceInput(state.poolABasePrice.toLocaleString('en-IN'));
+    setPoolBPriceInput(state.poolBBasePrice.toLocaleString('en-IN'));
+  }, [state.poolABasePrice, state.poolBBasePrice]);
+
+  useEffect(() => {
+    setGlobalPurseInput(setupInitialPurse.toLocaleString('en-IN'));
+  }, [setupInitialPurse]);
+
+  const handleSaveGlobalPurse = async () => {
+    const numeric = Number(globalPurseInput.replace(/,/g, '').trim());
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+      setSetupError('Initial Purse Per Team must be a valid positive amount.');
+      return;
+    }
+    setIsSavingGlobalPurse(true);
+    setSetupError(null);
+    try {
+      await updateSessionInitialPurse(numeric);
+      showToast(
+        `Initial Purse Per Team saved as ₹${numeric.toLocaleString('en-IN')} for the next auction session!`
+      );
+    } catch (err: any) {
+      setSetupError(err.message || 'Failed to update Initial Purse Per Team.');
+    } finally {
+      setIsSavingGlobalPurse(false);
+    }
+  };
+
+  // Handle open edit team modal
+  const handleOpenEditModal = (team: Team) => {
+    setEditingTeam(team);
+    setEditTeamName(team.name);
+    setEditCaptainName(team.captainName);
+    setEditCaptainRole(team.captainRole);
+    setEditError(null);
+  };
+
+  // Handle save team modifications
+  const handleSaveTeam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTeam) return;
+
+    if (!isAdmin) {
+      setEditError('Administrator authorization required. Non-admin users cannot edit team information.');
+      return;
+    }
+
+    const trimmedName = editTeamName.trim();
+    const trimmedCaptain = editCaptainName.trim();
+
+    if (!trimmedName) {
+      setEditError('Team name cannot be empty.');
+      return;
+    }
+
+    if (!trimmedCaptain) {
+      setEditError('Captain name cannot be empty.');
+      return;
+    }
+
+    // Check duplicate team name (case-insensitive, ignoring surrounding whitespace, excluding current team)
+    const isDuplicate = state.teams.some(
+      (t) =>
+        t.id !== editingTeam.id &&
+        t.name.trim().toLowerCase() === trimmedName.toLowerCase()
+    );
+
+    if (isDuplicate) {
+      setEditError(`A team named "${trimmedName}" already exists. Please enter a unique franchise name.`);
+      return;
+    }
+
+    const dupCaptainTeam = state.teams.find(
+      (t) =>
+        t.id !== editingTeam.id &&
+        t.captainName.trim().toLowerCase() === trimmedCaptain.toLowerCase()
+    );
+    if (dupCaptainTeam) {
+      setEditError(
+        `Captain "${trimmedCaptain}" is already leading ${dupCaptainTeam.name}. Please enter a unique captain name.`
+      );
+      return;
+    }
+
+    const dupStagedPlayer = stagingPlayers.find(
+      (p) => p.name.trim().toLowerCase() === trimmedCaptain.toLowerCase()
+    );
+    if (dupStagedPlayer) {
+      setEditError(
+        `"${trimmedCaptain}" is already listed in the staged player roster. Please remove the staged player first or enter a unique captain name.`
+      );
+      return;
+    }
+
+    setIsSavingTeam(true);
+    setEditError(null);
+
+    try {
+      const res = await teamService.updateTeamInDatabase({
+        teamId: editingTeam.id,
+        name: trimmedName,
+        captainName: trimmedCaptain,
+        captainRole: editCaptainRole,
+        accessToken: session?.accessToken,
+      });
+
+      if (!res.success) {
+        setEditError(res.error || 'Failed to update team details.');
+        return;
       }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+
+      await refreshData();
+      showToast(`Team "${trimmedName}" updated successfully!`);
+      setEditingTeam(null);
+    } catch (err: any) {
+      setEditError(err.message || 'Failed to update team details.');
+    } finally {
+      setIsSavingTeam(false);
+    }
+  };
 
   // New player form state
   const [newPlayerName, setNewPlayerName] = useState('');
   const [newPlayerRole, setNewPlayerRole] = useState<PlayerRole>('Forward');
   const [newPlayerPool, setNewPlayerPool] = useState<PlayerPool>('Pool A');
+  const [newPlayerPhotoFile, setNewPlayerPhotoFile] = useState<File | null>(null);
+  const [newPlayerPhotoPreview, setNewPlayerPhotoPreview] = useState<string | null>(null);
 
-  // Handle pool price update
-  const handleUpdatePrice = (pool: 'Pool A' | 'Pool B', rawVal: string) => {
-    const numeric = parseInt(rawVal.replace(/,/g, ''), 10);
-    if (!isNaN(numeric) && numeric >= 0) {
-      dispatch({
-        type: 'UPDATE_POOL_PRICE',
-        payload: { pool, price: numeric },
-      });
+  // Persist pool base prices to PostgreSQL
+  const handleSavePoolPrices = async () => {
+    const priceA = parseInt(poolAPriceInput.replace(/,/g, ''), 10);
+    const priceB = parseInt(poolBPriceInput.replace(/,/g, ''), 10);
+    if (isNaN(priceA) || priceA < 0 || isNaN(priceB) || priceB < 0) {
+      setSetupError('Please enter valid non-negative numbers for Pool A and Pool B base prices.');
+      return;
+    }
+
+    setIsSavingPools(true);
+    setSetupError(null);
+    try {
+      const cfgA = poolConfigs.find((c) => c.pool_name === 'Pool A');
+      const cfgB = poolConfigs.find((c) => c.pool_name === 'Pool B');
+      const cfgUnsold = poolConfigs.find((c) => c.pool_name === 'Unsold Final');
+
+      await updatePoolConfigurations([
+        {
+          poolName: 'Pool A',
+          basePrice: priceA,
+          minBidIncrement: cfgA ? Number(cfgA.min_bid_increment) : 500,
+        },
+        {
+          poolName: 'Pool B',
+          basePrice: priceB,
+          minBidIncrement: cfgB ? Number(cfgB.min_bid_increment) : 500,
+        },
+        {
+          poolName: 'Unsold Final',
+          basePrice: cfgUnsold ? Number(cfgUnsold.base_price) : priceB,
+          minBidIncrement: cfgUnsold ? Number(cfgUnsold.min_bid_increment) : 500,
+        },
+      ]);
+      showToast('Pool base prices saved to database!');
+    } catch (err: any) {
+      setSetupError(err.message || 'Failed to save pool configurations.');
+    } finally {
+      setIsSavingPools(false);
     }
   };
 
-  const handleAddPlayer = (e: React.FormEvent) => {
+  const findDuplicatePlayerPrompt = (
+    candidateName: string,
+    excludeStagingId?: string
+  ): string | null => {
+    const trimmed = candidateName.trim();
+    const normalized = trimmed.toLowerCase();
+
+    const dupStaged = stagingPlayers.find(
+      (p) => p.id !== excludeStagingId && p.name.trim().toLowerCase() === normalized
+    );
+    if (dupStaged) {
+      return `Duplicate name: "${trimmed}" already exists in the staged player list. Please enter a unique name.`;
+    }
+
+    const dupCaptainTeam = state.teams.find(
+      (t) => t.captainName.trim().toLowerCase() === normalized
+    );
+    if (dupCaptainTeam) {
+      return `Duplicate name: "${trimmed}" is already assigned as Captain of ${dupCaptainTeam.name}. Please enter a unique name.`;
+    }
+
+    const dupRetained = retainedPlayers.find(
+      (p) => p.name.trim().toLowerCase() === normalized
+    );
+    if (dupRetained) {
+      return `Duplicate name: "${trimmed}" is already registered as a Retained Player. Please enter a unique name.`;
+    }
+
+    return null;
+  };
+
+  const handleAddPlayer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newPlayerName.trim()) return;
+    const trimmedName = newPlayerName.trim();
+    if (!trimmedName) return;
 
-    const basePrice =
-      newPlayerPool === 'Pool A' ? state.poolABasePrice : state.poolBBasePrice;
+    const dupMsg = findDuplicatePlayerPrompt(trimmedName);
+    if (dupMsg) {
+      setPlayerModalError(dupMsg);
+      return;
+    }
 
-    dispatch({
-      type: 'ADD_PLAYER',
-      payload: {
-        lotNumber: state.players.length + 1,
-        name: newPlayerName.trim(),
+    setIsSavingPlayer(true);
+    setPlayerModalError(null);
+    let createdPlayerId: string | null = null;
+    let uploadedPath: string | null = null;
+
+    try {
+      const created = await createPlayer({
+        name: trimmedName,
         role: newPlayerRole,
         roleDetail: `${newPlayerRole} (${newPlayerRole.slice(0, 3).toUpperCase()})`,
         pool: newPlayerPool,
-        basePrice,
-        dept: 'Eng \'26',
-      },
-    });
+      });
 
-    setNewPlayerName('');
-    setShowAddPlayerModal(false);
+      createdPlayerId = created?.id || null;
+
+      if (newPlayerPhotoFile && createdPlayerId) {
+        uploadedPath = await uploadPlayerPhoto(createdPlayerId, newPlayerPhotoFile);
+        await updatePlayer(createdPlayerId, { photoPath: uploadedPath });
+      }
+
+      setNewPlayerName('');
+      setNewPlayerPhotoFile(null);
+      setNewPlayerPhotoPreview(null);
+      setShowAddPlayerModal(false);
+      showToast('Player registered in database!');
+    } catch (err: any) {
+      // Roll back partial state so no orphaned Storage object or half-created player remains
+      if (uploadedPath) {
+        await deletePlayerPhoto(uploadedPath);
+      }
+      if (createdPlayerId) {
+        await deletePlayer(createdPlayerId).catch(() => {});
+      }
+      setPlayerModalError(sanitizeUserFacingError(err, 'Failed to add player. Please try again.'));
+    } finally {
+      setIsSavingPlayer(false);
+    }
   };
 
-  const filteredPlayers = state.players.filter((p) => {
+  const handleOpenEditPlayer = (player: Player) => {
+    setEditingPlayer(player);
+    setEditPlayerName(player.name);
+    setEditPlayerRole(player.role);
+    setEditPlayerPool(player.pool);
+    setEditPlayerPhotoFile(null);
+    setEditPlayerPhotoPreview(player.photoUrl || null);
+    setPlayerModalError(null);
+  };
+
+  const handleSaveEditPlayer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingPlayer || !editPlayerName.trim()) return;
+
+    const dupMsg = findDuplicatePlayerPrompt(editPlayerName.trim(), editingPlayer.id);
+    if (dupMsg) {
+      setPlayerModalError(dupMsg);
+      return;
+    }
+
+    setIsSavingPlayer(true);
+    setPlayerModalError(null);
+    const oldPhotoPath = editingPlayer.photoPath || null;
+    let newPhotoPath: string | null = null;
+
+    try {
+      const updatePayload: Partial<{
+        name: string;
+        role: PlayerRole;
+        pool: PlayerPool;
+        roleDetail: string;
+        photoUrl: string | null;
+        photoPath: string | null;
+      }> = {
+        name: editPlayerName.trim(),
+        role: editPlayerRole,
+        roleDetail: `${editPlayerRole} (${editPlayerRole.slice(0, 3).toUpperCase()})`,
+        pool: editPlayerPool,
+      };
+
+      if (editPlayerPhotoFile) {
+        // Upload new image first, update DB reference, then delete old object
+        newPhotoPath = await uploadPlayerPhoto(editingPlayer.id, editPlayerPhotoFile);
+        updatePayload.photoPath = newPhotoPath;
+        updatePayload.photoUrl = null;
+      } else if (editPlayerPhotoPreview === null && (oldPhotoPath || editingPlayer.photoUrl)) {
+        // Explicit removal
+        updatePayload.photoPath = null;
+        updatePayload.photoUrl = null;
+      }
+
+      await updatePlayer(editingPlayer.id, updatePayload);
+
+      // Delete old Storage object ONLY after DB update succeeds
+      if (oldPhotoPath && (newPhotoPath || editPlayerPhotoPreview === null)) {
+        await deletePlayerPhoto(oldPhotoPath);
+      }
+
+      setEditingPlayer(null);
+      setEditPlayerPhotoFile(null);
+      setEditPlayerPhotoPreview(null);
+      showToast(`Player "${editPlayerName.trim()}" updated!`);
+    } catch (err: any) {
+      // Clean up newly uploaded file if DB update failed
+      if (newPhotoPath) {
+        await deletePlayerPhoto(newPhotoPath);
+      }
+      setPlayerModalError(sanitizeUserFacingError(err, 'Failed to update player. Please try again.'));
+    } finally {
+      setIsSavingPlayer(false);
+    }
+  };
+
+  const handlePoolChange = async (playerId: string, pool: PlayerPool) => {
+    setSetupError(null);
+    try {
+      await updatePlayer(playerId, { pool });
+      showToast(`Player moved to ${pool}.`);
+    } catch (err: any) {
+      setSetupError(sanitizeUserFacingError(err, 'Failed to update player pool.'));
+    }
+  };
+
+  const handleConfirmDeletePlayer = async () => {
+    if (!deletingPlayer || isDeletingPlayer) return;
+    setIsDeletingPlayer(true);
+    setSetupError(null);
+    try {
+      await deletePlayer(deletingPlayer.id);
+      showToast(`Removed "${deletingPlayer.name}" from catalog.`);
+      setDeletingPlayer(null);
+    } catch (err: any) {
+      setSetupError(err.message || 'Failed to remove player.');
+      setDeletingPlayer(null);
+    } finally {
+      setIsDeletingPlayer(false);
+    }
+  };
+
+  const handleStartAuction = async () => {
+    if (isStartingSession) return;
+    setIsStartingSession(true);
+    setSetupError(null);
+    try {
+      await createAndStartNewSession({
+        title: sessionTitleInput.trim() || undefined,
+      });
+      setShowStartModal(false);
+      navigate('/live');
+    } catch (err: any) {
+      setSetupError(sanitizeUserFacingError(err, 'Failed to start new auction session.'));
+      setShowStartModal(false);
+    } finally {
+      setIsStartingSession(false);
+    }
+  };
+
+  const handleConfirmEmergencyReset = async () => {
+    if (isEmergencyResetting) return;
+    setIsEmergencyResetting(true);
+    setSetupError(null);
+    try {
+      const res = await emergencyRemoveStagedPlayers();
+      setShowEmergencyResetModal(false);
+      showToast(
+        `Emergency reset complete: ${res.deletedCount} staged player(s) removed; ${res.preservedProtectedCount} protected player(s) preserved.`
+      );
+    } catch (err: any) {
+      setSetupError(err.message || 'Failed to remove staged players.');
+      setShowEmergencyResetModal(false);
+    } finally {
+      setIsEmergencyResetting(false);
+    }
+  };
+
+  const auctionablePlayers = stagingPlayers;
+
+  const filteredPlayers = auctionablePlayers.filter((p) => {
     const matchesFilter = playerFilter === 'All' || p.pool === playerFilter;
     const matchesQuery =
       searchQuery.trim() === '' ||
@@ -78,21 +493,81 @@ export const AuctionSetup: React.FC = () => {
     return matchesFilter && matchesQuery;
   });
 
-  const poolACount = state.players.filter((p) => p.pool === 'Pool A').length;
-  const poolBCount = state.players.filter((p) => p.pool === 'Pool B').length;
+  const poolACount = auctionablePlayers.filter((p) => p.pool === 'Pool A').length;
+  const poolBCount = auctionablePlayers.filter((p) => p.pool === 'Pool B').length;
 
   return (
-    <main className="w-full pt-20 pb-16 flex-1 bg-[#101418] animate-page-fade">
+    <main className="w-full pt-20 pb-16 flex-1 bg-[#101418]">
+      {/* Toast Feedback Notification */}
+      {successToast && (
+        <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-xl font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
+          <span className="material-symbols-outlined text-lg">check_circle</span>
+          <span>{successToast}</span>
+        </div>
+      )}
+
       <div className="w-full max-w-7xl mx-auto px-4 md:px-6 flex flex-col gap-8">
-        {/* TITLE SECTION */}
-        <div className="border-b border-[#242B33] pb-5">
-          <h1 className="font-display text-4xl md:text-5xl font-extrabold uppercase text-[#F4F5F0] tracking-tight">
-            Auction Setup
-          </h1>
-          <p className="font-body text-[#8E98A5] text-base md:text-lg mt-1">
-            Configure participating teams, player pools, and base prices before launching
-            the auction.
-          </p>
+        {/* Error Feedback Banner */}
+        {setupError && (
+          <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <span className="material-symbols-outlined text-base text-red-400">error</span>
+              <span>{setupError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSetupError(null)}
+              className="text-red-300 hover:text-white"
+              aria-label="Dismiss error"
+            >
+              <span className="material-symbols-outlined text-base">close</span>
+            </button>
+          </div>
+        )}
+
+        {/* TITLE SECTION + TOP-RIGHT AUCTION CONTROL PANEL */}
+        <div className="border-b border-[#242B33] pb-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h1 className="font-display text-4xl md:text-5xl font-extrabold uppercase text-[#F4F5F0] tracking-tight">
+              Auction Setup
+            </h1>
+            <p className="font-body text-[#8E98A5] text-base md:text-lg mt-1">
+              Configure participating teams, player pools, and base prices before launching
+              the auction.
+            </p>
+          </div>
+
+          {/* Compact Top-Right Control Panel: Session Name + Start Auction */}
+          <div className="bg-[#181E24] border border-[#343D48] rounded-xl p-3 sm:p-3.5 flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0 shadow-lg">
+            <div className="flex flex-col gap-1">
+              <label
+                htmlFor="auction-session-name"
+                className="font-mono text-[10px] uppercase tracking-wider text-[#8E98A5] font-semibold"
+              >
+                Auction Session Name
+              </label>
+              <input
+                id="auction-session-name"
+                type="text"
+                disabled={isStartingSession}
+                value={sessionTitleInput}
+                onChange={(e) => setSessionTitleInput(e.target.value)}
+                placeholder="e.g. OSL Season 2026"
+                className="w-52 sm:w-56 bg-[#101418] px-3 py-1.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] font-mono text-sm font-bold text-[#F4F5F0] placeholder-[#525D6A] focus:outline-none disabled:opacity-60"
+              />
+            </div>
+
+            <div className="hidden sm:block w-px h-10 bg-[#343D48]" />
+
+            <button
+              type="button"
+              onClick={() => setShowStartModal(true)}
+              className="px-6 py-2.5 rounded-lg bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] font-display text-lg font-bold uppercase tracking-tight shadow-[0_0_18px_rgba(199,243,107,0.25)] transition-all flex items-center justify-center gap-2 shrink-0"
+            >
+              <span className="material-symbols-outlined text-[20px]">play_circle</span>
+              <span>Start Auction</span>
+            </button>
+          </div>
         </div>
 
         {/* SECTION A: FIVE-TEAM CONFIGURATION */}
@@ -108,7 +583,7 @@ export const AuctionSetup: React.FC = () => {
               </span>
             </div>
             <span className="text-xs font-mono text-[#8E98A5]">
-              All participating clubs start with an equal purse of ₹ 1,00,000
+              Setup target: ₹ {setupInitialPurse.toLocaleString('en-IN')} per club (applies on session start)
             </span>
           </div>
 
@@ -133,9 +608,20 @@ export const AuctionSetup: React.FC = () => {
                       <span className="font-mono text-xs font-semibold text-[#8E98A5]">
                         TEAM 0{idx + 1}
                       </span>
-                      <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#101418] text-[#C7F36B] border border-[#343D48]">
-                        {team.shortCode}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#101418] text-[#C7F36B] border border-[#343D48]">
+                          {deriveTeamShortCode(team.name, team.shortCode)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEditModal(team)}
+                          className="p-1 rounded bg-[#101418] hover:bg-[#1E252D] hover:border-[#C7F36B]/60 border border-[#343D48] text-[#8E98A5] hover:text-[#C7F36B] transition-colors"
+                          title={`Edit ${team.name} details`}
+                          aria-label={`Edit ${team.name} details`}
+                        >
+                          <span className="material-symbols-outlined text-[15px]">edit</span>
+                        </button>
+                      </div>
                     </div>
                     <h3 className="font-display text-xl font-bold uppercase text-[#F4F5F0] leading-tight">
                       {team.name}
@@ -157,11 +643,13 @@ export const AuctionSetup: React.FC = () => {
                       </div>
                     </div>
                   </div>
-                  <div className="mt-3 pt-3 border-t border-[#343D48]/70 flex items-center justify-between">
-                    <span className="font-mono text-xs text-[#8E98A5]">PURSE</span>
-                    <span className="font-mono text-sm font-bold text-[#C7F36B]">
-                      ₹ {team.initialPurse.toLocaleString('en-IN')}
-                    </span>
+                  <div>
+                    <div className="mt-3 pt-3 border-t border-[#343D48]/70 flex items-center justify-between">
+                      <span className="font-mono text-xs text-[#8E98A5]">NEXT SESSION PURSE</span>
+                      <span className="font-mono text-sm font-bold text-[#C7F36B]">
+                        ₹ {setupInitialPurse.toLocaleString('en-IN')}
+                      </span>
+                    </div>
                   </div>
                 </div>
               );
@@ -178,8 +666,64 @@ export const AuctionSetup: React.FC = () => {
                 Pool &amp; Base Price Configuration
               </h2>
             </div>
+            <button
+              type="button"
+              disabled={isSavingPools}
+              onClick={handleSavePoolPrices}
+              className="px-4 py-1.5 rounded bg-[#C7F36B] hover:bg-[#b8e75b] disabled:opacity-50 text-[#132200] text-xs font-mono font-bold uppercase flex items-center gap-1.5 transition-colors"
+            >
+              <span className="material-symbols-outlined text-[16px]">save</span>
+              <span>{isSavingPools ? 'Saving...' : 'Save Pool Prices'}</span>
+            </button>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Global Initial Purse Per Team Card */}
+            <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs font-bold text-[#C7F36B] bg-[#101418] px-2 py-0.5 rounded border border-[#343D48]">
+                    GLOBAL // ALL TEAMS
+                  </span>
+                  <span className="font-mono text-xs text-[#8E98A5]">Applies on Start</span>
+                </div>
+                <h3 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mt-2">
+                  Initial Purse
+                </h3>
+              </div>
+              <div className="bg-[#181E24] p-3 rounded border border-[#343D48] flex items-center justify-between gap-2">
+                <div>
+                  <label
+                    className="block font-mono text-[11px] text-[#8E98A5] uppercase"
+                    htmlFor="global-initial-purse"
+                  >
+                    Purse Per Team
+                  </label>
+                  <span className="text-xs text-[#8E98A5]">Uniform franchise budget</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-1 bg-[#101418] px-2.5 py-1.5 rounded border border-[#343D48] focus-within:border-[#C7F36B]">
+                    <span className="font-mono font-bold text-[#C7F36B]">₹</span>
+                    <input
+                      className="w-24 bg-transparent font-mono text-base font-bold text-[#F4F5F0] focus:outline-none disabled:opacity-60"
+                      id="global-initial-purse"
+                      type="text"
+                      disabled={isSavingGlobalPurse}
+                      value={globalPurseInput}
+                      onChange={(e) => setGlobalPurseInput(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isSavingGlobalPurse}
+                    onClick={handleSaveGlobalPurse}
+                    className="px-2.5 py-1.5 rounded bg-[#242B33] hover:bg-[#2E3742] border border-[#343D48] hover:border-[#C7F36B]/60 text-xs font-mono font-bold uppercase text-[#F4F5F0] hover:text-[#C7F36B] transition-colors disabled:opacity-40"
+                  >
+                    {isSavingGlobalPurse ? '...' : 'Save'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
             {/* Pool A Card */}
             <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
               <div>
@@ -212,10 +756,7 @@ export const AuctionSetup: React.FC = () => {
                     id="pool-a-price"
                     type="text"
                     value={poolAPriceInput}
-                    onChange={(e) => {
-                      setPoolAPriceInput(e.target.value);
-                      handleUpdatePrice('Pool A', e.target.value);
-                    }}
+                    onChange={(e) => setPoolAPriceInput(e.target.value)}
                   />
                 </div>
               </div>
@@ -253,42 +794,11 @@ export const AuctionSetup: React.FC = () => {
                     id="pool-b-price"
                     type="text"
                     value={poolBPriceInput}
-                    onChange={(e) => {
-                      setPoolBPriceInput(e.target.value);
-                      handleUpdatePrice('Pool B', e.target.value);
-                    }}
+                    onChange={(e) => setPoolBPriceInput(e.target.value)}
                   />
                 </div>
               </div>
             </div>
-          </div>
-        </section>
-
-        {/* SECTION: PLAYER RETENTION POLICY BANNER */}
-        <section className="bg-[#242B33] border border-[#343D48] rounded-lg p-4 flex flex-col md:flex-row md:items-center justify-between gap-3 bg-[#181E24]/60">
-          <div className="flex items-start md:items-center gap-3">
-            <div className="w-9 h-9 rounded bg-[#101418] border border-[#343D48] flex items-center justify-center text-[#C7F36B] shrink-0">
-              <span className="material-symbols-outlined text-[20px]">shield_person</span>
-            </div>
-            <div className="flex flex-col">
-              <div className="flex items-center gap-2">
-                <span className="font-display text-lg font-bold uppercase text-[#F4F5F0]">
-                  Player Retention Policy
-                </span>
-                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-[#101418] text-[#C7F36B] border border-[#343D48]">
-                  Pending League Confirmation
-                </span>
-              </div>
-              <p className="text-xs text-[#8E98A5] mt-0.5">
-                If confirmed by league officials, retained players bypass auction pools and
-                join squads directly with a 'RETAINED' status without affecting base price
-                pools.
-              </p>
-            </div>
-          </div>
-          <div className="shrink-0 font-mono text-xs text-[#8E98A5] bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] flex items-center gap-1.5">
-            <span className="material-symbols-outlined text-[16px] text-[#C7F36B]">info</span>
-            <span>Roster status will update upon approval</span>
           </div>
         </section>
 
@@ -304,19 +814,17 @@ export const AuctionSetup: React.FC = () => {
                 </span>
               </h2>
               <span className="font-mono text-xs text-[#8E98A5] bg-[#181E24] px-2 py-0.5 rounded border border-[#242B33]">
-                {state.players.length} Indexed
+                {auctionablePlayers.length} Indexed
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                onClick={() =>
-                  alert('CSV Import feature will ingest player registration spreadsheets.')
-                }
-                className="px-3 py-1.5 rounded bg-[#242B33] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium flex items-center gap-1.5 border border-[#343D48] transition-colors"
+                onClick={() => setShowEmergencyResetModal(true)}
+                className="px-3 py-1.5 rounded bg-red-500/10 hover:bg-red-500/20 border border-red-500/40 text-red-300 text-xs font-mono font-bold uppercase flex items-center gap-1.5 transition-colors"
               >
-                <span className="material-symbols-outlined text-[18px]">upload_file</span>
-                <span>Import CSV</span>
+                <span className="material-symbols-outlined text-[16px]">delete_sweep</span>
+                <span>Emergency Reset: Remove All Staged Players</span>
               </button>
               <button
                 type="button"
@@ -355,7 +863,7 @@ export const AuctionSetup: React.FC = () => {
                       : 'bg-[#101418] text-[#8E98A5] hover:text-[#F4F5F0] border border-[#343D48]'
                   }`}
                 >
-                  All ({state.players.length})
+                  All ({auctionablePlayers.length})
                 </button>
                 <button
                   type="button"
@@ -417,13 +925,7 @@ export const AuctionSetup: React.FC = () => {
                           }`}
                           value={player.pool}
                           onChange={(e) =>
-                            dispatch({
-                              type: 'UPDATE_PLAYER_POOL',
-                              payload: {
-                                playerId: player.id,
-                                pool: e.target.value as PlayerPool,
-                              },
-                            })
+                            handlePoolChange(player.id, e.target.value as PlayerPool)
                           }
                         >
                           <option value="Pool A">Pool A</option>
@@ -437,11 +939,9 @@ export const AuctionSetup: React.FC = () => {
                         <div className="flex items-center justify-center gap-1.5 text-[#8E98A5]">
                           <button
                             type="button"
-                            onClick={() =>
-                              alert(`Edit settings for player ${player.name}`)
-                            }
+                            onClick={() => handleOpenEditPlayer(player)}
                             className="p-1 hover:text-[#C7F36B] transition-colors"
-                            title="Edit"
+                            title="Edit Player"
                           >
                             <span className="material-symbols-outlined text-[18px]">
                               edit
@@ -449,14 +949,14 @@ export const AuctionSetup: React.FC = () => {
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              dispatch({
-                                type: 'REMOVE_PLAYER',
-                                payload: player.id,
-                              })
+                            disabled={Boolean(player.hasProtectedHistory)}
+                            onClick={() => setDeletingPlayer(player)}
+                            className="p-1 hover:text-red-400 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
+                            title={
+                              player.hasProtectedHistory
+                                ? 'Protected: player has auction/squad history'
+                                : 'Remove Player'
                             }
-                            className="p-1 hover:text-red-400 transition-colors"
-                            title="Remove"
                           >
                             <span className="material-symbols-outlined text-[18px]">
                               delete
@@ -473,7 +973,7 @@ export const AuctionSetup: React.FC = () => {
             {/* Table Footer / Summary */}
             <div className="p-3 bg-[#181E24] border-t border-[#343D48] flex items-center justify-between text-xs font-mono text-[#8E98A5]">
               <span>
-                Showing {filteredPlayers.length} of {state.players.length} registered
+                Showing {filteredPlayers.length} of {auctionablePlayers.length} registered
                 athletes
               </span>
               <span>
@@ -483,118 +983,282 @@ export const AuctionSetup: React.FC = () => {
           </div>
         </section>
 
-        {/* SECTION D: READINESS CHECKLIST & START AUCTION */}
-        <section className="bg-[#242B33] border border-[#343D48] rounded-lg p-6">
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-6">
-            <div className="flex flex-col gap-2.5">
-              <h3 className="font-display text-2xl font-bold uppercase tracking-tight text-[#F4F5F0]">
-                Readiness Checklist
-              </h3>
-              <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-6 text-sm">
-                <div className="flex items-center gap-2 text-[#C7F36B]">
-                  <span className="material-symbols-outlined text-[20px]">
-                    check_circle
+        {/* SECTION D: READINESS CHECKLIST */}
+        <section className="bg-[#242B33] border border-[#343D48] rounded-xl p-6">
+          <div className="flex flex-col gap-2.5">
+            <h3 className="font-display text-2xl font-bold uppercase tracking-tight text-[#F4F5F0]">
+              Readiness Checklist
+            </h3>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-6 text-sm">
+              <div className="flex items-center gap-2 text-[#C7F36B]">
+                <span className="material-symbols-outlined text-[20px]">
+                  check_circle
+                </span>
+                <span className="font-medium text-[#F4F5F0]">
+                  5 Teams Configured{' '}
+                  <span className="text-[#8E98A5] text-xs font-mono">
+                    (₹{setupInitialPurse.toLocaleString('en-IN')} purse configured)
                   </span>
-                  <span className="font-medium text-[#F4F5F0]">
-                    5 Teams Configured{' '}
-                    <span className="text-[#8E98A5] text-xs font-mono">
-                      (₹1,00,000 purse set)
-                    </span>
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 text-[#C7F36B]">
-                  <span className="material-symbols-outlined text-[20px]">
-                    check_circle
-                  </span>
-                  <span className="font-medium text-[#F4F5F0]">
-                    Pools &amp; Base Prices Configured
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 text-[#C7F36B]">
-                  <span className="material-symbols-outlined text-[20px]">
-                    check_circle
-                  </span>
-                  <span className="font-medium text-[#F4F5F0]">
-                    Player Roster Indexed &amp; Assigned
-                  </span>
-                </div>
+                </span>
               </div>
-            </div>
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowStartModal(true)}
-                className="px-8 py-3.5 rounded bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] font-display text-xl font-bold uppercase tracking-tight shadow-[0_0_20px_rgba(199,243,107,0.3)] transition-all flex items-center justify-center gap-2"
-              >
-                <span className="material-symbols-outlined text-[22px]">play_circle</span>
-                <span>Start Auction</span>
-              </button>
+              <div className="flex items-center gap-2 text-[#C7F36B]">
+                <span className="material-symbols-outlined text-[20px]">
+                  check_circle
+                </span>
+                <span className="font-medium text-[#F4F5F0]">
+                  Pools &amp; Base Prices Configured
+                </span>
+              </div>
+              <div className="flex items-center gap-2 text-[#C7F36B]">
+                <span className="material-symbols-outlined text-[20px]">
+                  check_circle
+                </span>
+                <span className="font-medium text-[#F4F5F0]">
+                  Player Roster Indexed &amp; Assigned
+                </span>
+              </div>
             </div>
           </div>
         </section>
       </div>
 
       {/* CONFIRMATION PROMPT MODAL */}
-      {showStartModal && (
-        <div
-          className="fixed inset-0 z-50 bg-[#101418]/80 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
-          onClick={() => setShowStartModal(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="bg-[#242B33] border border-[#343D48] rounded-xl max-w-md w-full p-6 shadow-2xl relative animate-modal-pop"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h4 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mb-2">
-              Launch Live Auction?
+      <Modal
+        isOpen={showStartModal}
+        onClose={() => setShowStartModal(false)}
+        maxWidthClass="max-w-md"
+        ariaLabel="Start New Auction Session"
+        disableClose={isStartingSession}
+      >
+        <div className="p-6">
+          <h4 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mb-2">
+            Start New Auction Session?
+          </h4>
+          <p className="text-sm text-[#8E98A5] mb-5 leading-relaxed">
+            Are you sure you want to start a new auction session with the current setup? This will terminate the previous active auction session, if one exists, and initialize a new session.
+          </p>
+          <div className="flex items-center justify-end gap-3">
+            <button
+              type="button"
+              disabled={isStartingSession}
+              onClick={() => setShowStartModal(false)}
+              className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isStartingSession}
+              onClick={handleStartAuction}
+              className="px-5 py-2 rounded bg-[#C7F36B] hover:bg-[#b8e75b] disabled:opacity-50 text-[#132200] text-sm font-bold transition-all duration-150 active:scale-95 shadow-md"
+            >
+              {isStartingSession ? 'Starting...' : 'Start New Auction'}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* CONFIRM DELETE INDIVIDUAL PLAYER MODAL */}
+      <Modal
+        isOpen={Boolean(deletingPlayer)}
+        onClose={() => setDeletingPlayer(null)}
+        maxWidthClass="max-w-md"
+        ariaLabel="Confirm Delete Player"
+        disableClose={isDeletingPlayer}
+      >
+        {deletingPlayer && (
+          <div className="p-6">
+            <h4 className="font-display text-2xl font-bold uppercase text-red-300 mb-2">
+              Delete Staged Player?
             </h4>
-            <p className="text-sm text-[#8E98A5] mb-5">
-              All 5 teams, base prices (₹{state.poolABasePrice.toLocaleString('en-IN')} / ₹
-              {state.poolBBasePrice.toLocaleString('en-IN')}), and {state.players.length}{' '}
-              players are ready. Starting will lock setup and transition into the Live
-              Auction Room.
+            <p className="text-sm text-[#8E98A5] mb-5 leading-relaxed">
+              Are you sure you want to permanently remove{' '}
+              <strong className="text-[#F4F5F0]">{deletingPlayer.name}</strong> ({deletingPlayer.role} • {deletingPlayer.pool}) from the staged roster?
             </p>
             <div className="flex items-center justify-end gap-3">
               <button
                 type="button"
-                onClick={() => setShowStartModal(false)}
-                className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors"
+                disabled={isDeletingPlayer}
+                onClick={() => setDeletingPlayer(null)}
+                className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  dispatch({ type: 'START_AUCTION' });
-                  setShowStartModal(false);
-                  navigate('/live');
-                }}
-                className="px-5 py-2 rounded bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] text-sm font-bold transition-all duration-150 active:scale-95 shadow-md"
+                disabled={isDeletingPlayer}
+                onClick={handleConfirmDeletePlayer}
+                className="px-5 py-2 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-sm font-bold transition-all duration-150 active:scale-95 shadow-md"
               >
-                Confirm &amp; Start
+                {isDeletingPlayer ? 'Deleting...' : 'Delete Player'}
               </button>
             </div>
           </div>
+        )}
+      </Modal>
+
+      {/* EMERGENCY RESET MODAL */}
+      <Modal
+        isOpen={showEmergencyResetModal}
+        onClose={() => setShowEmergencyResetModal(false)}
+        maxWidthClass="max-w-md"
+        ariaLabel="Emergency Reset Staged Players"
+        disableClose={isEmergencyResetting}
+      >
+        <div className="p-6">
+          <div className="flex items-center gap-2.5 mb-3">
+            <span className="material-symbols-outlined text-2xl text-red-400">warning</span>
+            <h4 className="font-display text-2xl font-bold uppercase text-red-300">
+              Emergency Reset: Remove Staged Players?
+            </h4>
+          </div>
+          <p className="text-sm text-[#8E98A5] mb-4 leading-relaxed">
+            This will permanently delete all eligible unauctioned staged players so you can re-enter the auction pool from scratch.
+          </p>
+          <div className="bg-[#181E24] border border-[#343D48] rounded-lg p-3 mb-5 text-xs font-mono text-[#8E98A5] space-y-1">
+            <div className="text-[#C7F36B] font-bold">PROTECTED &amp; PRESERVED:</div>
+            <div>• All team captains</div>
+            <div>• All retained players</div>
+            <div>• All players with sold/unsold lot or squad history</div>
+          </div>
+          <div className="flex items-center justify-end gap-3">
+            <button
+              type="button"
+              disabled={isEmergencyResetting}
+              onClick={() => setShowEmergencyResetModal(false)}
+              className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isEmergencyResetting}
+              onClick={handleConfirmEmergencyReset}
+              className="px-5 py-2 rounded bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white text-sm font-bold transition-all duration-150 active:scale-95 shadow-md"
+            >
+              {isEmergencyResetting ? 'Removing...' : 'Confirm Remove All Staged'}
+            </button>
+          </div>
         </div>
-      )}
+      </Modal>
 
       {/* ADD PLAYER MODAL */}
-      {showAddPlayerModal && (
-        <div
-          className="fixed inset-0 z-50 bg-[#101418]/80 backdrop-blur-sm flex items-center justify-center p-4 animate-modal-backdrop"
-          onClick={() => setShowAddPlayerModal(false)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="bg-[#242B33] border border-[#343D48] rounded-xl max-w-md w-full p-6 shadow-2xl relative animate-modal-pop"
-            onClick={(e) => e.stopPropagation()}
-          >
+      <Modal
+        isOpen={showAddPlayerModal}
+        onClose={() => {
+          setShowAddPlayerModal(false);
+          setPlayerModalError(null);
+        }}
+        maxWidthClass="max-w-md"
+        ariaLabel="Add New Player"
+        disableClose={isSavingPlayer}
+      >
+        <div className="p-6 overflow-y-auto custom-scrollbar">
+          <h4 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mb-4">
+            Add New Player
+          </h4>
+          {playerModalError && (
+            <div className="mb-4 bg-red-500/10 border border-red-500/40 rounded-lg p-3 text-red-300 text-xs font-mono flex items-center gap-2">
+              <span className="material-symbols-outlined text-sm text-red-400">error</span>
+              <span>{playerModalError}</span>
+            </div>
+          )}
+          <form onSubmit={handleAddPlayer} className="space-y-4">
+            <div>
+              <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1">
+                Player Name
+              </label>
+              <input
+                required
+                type="text"
+                value={newPlayerName}
+                onChange={(e) => setNewPlayerName(e.target.value)}
+                placeholder="e.g. S. Vinay Kumar"
+                className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3 py-2 rounded border border-[#343D48] focus:border-[#C7F36B] focus:outline-none"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1">
+                  Position / Role
+                </label>
+                <select
+                  value={newPlayerRole}
+                  onChange={(e) => setNewPlayerRole(e.target.value as PlayerRole)}
+                  className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3 py-2 rounded border border-[#343D48] focus:outline-none"
+                >
+                  <option value="Forward">Forward</option>
+                  <option value="Midfielder">Midfielder</option>
+                  <option value="Defender">Defender</option>
+                  <option value="Goalkeeper">Goalkeeper</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1">
+                  Assigned Pool
+                </label>
+                <select
+                  value={newPlayerPool}
+                  onChange={(e) => setNewPlayerPool(e.target.value as PlayerPool)}
+                  className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3 py-2 rounded border border-[#343D48] focus:outline-none"
+                >
+                  <option value="Pool A">Pool A</option>
+                  <option value="Pool B">Pool B</option>
+                </select>
+              </div>
+            </div>
+            <PlayerPhotoField
+              previewUrl={newPlayerPhotoPreview}
+              onSelectFile={(file, preview) => {
+                setNewPlayerPhotoFile(file);
+                setNewPlayerPhotoPreview(preview);
+              }}
+              disabled={isSavingPlayer}
+            />
+            <div className="flex items-center justify-end gap-3 pt-2">
+              <button
+                type="button"
+                disabled={isSavingPlayer}
+                onClick={() => setShowAddPlayerModal(false)}
+                className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingPlayer}
+                className="px-5 py-2 rounded bg-[#C7F36B] hover:bg-[#b8e75b] disabled:opacity-50 text-[#132200] text-sm font-bold transition-all duration-150 active:scale-95 shadow-md"
+              >
+                {isSavingPlayer ? 'Saving...' : 'Save Player'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Modal>
+
+      {/* EDIT PLAYER MODAL (Unified 4-field layout matching Add New Player) */}
+      <Modal
+        isOpen={Boolean(editingPlayer)}
+        onClose={() => {
+          setEditingPlayer(null);
+          setPlayerModalError(null);
+        }}
+        maxWidthClass="max-w-md"
+        ariaLabel="Edit Player"
+        disableClose={isSavingPlayer}
+      >
+        {editingPlayer && (
+          <div className="p-6 overflow-y-auto custom-scrollbar">
             <h4 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mb-4">
-              Add New Player
+              Edit Player
             </h4>
-            <form onSubmit={handleAddPlayer} className="space-y-4">
+            {playerModalError && (
+              <div className="mb-4 bg-red-500/10 border border-red-500/40 rounded-lg p-3 text-red-300 text-xs font-mono flex items-center gap-2">
+                <span className="material-symbols-outlined text-sm text-red-400">error</span>
+                <span>{playerModalError}</span>
+              </div>
+            )}
+            <form onSubmit={handleSaveEditPlayer} className="space-y-4">
               <div>
                 <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1">
                   Player Name
@@ -602,9 +1266,8 @@ export const AuctionSetup: React.FC = () => {
                 <input
                   required
                   type="text"
-                  value={newPlayerName}
-                  onChange={(e) => setNewPlayerName(e.target.value)}
-                  placeholder="e.g. S. Vinay Kumar"
+                  value={editPlayerName}
+                  onChange={(e) => setEditPlayerName(e.target.value)}
                   className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3 py-2 rounded border border-[#343D48] focus:border-[#C7F36B] focus:outline-none"
                 />
               </div>
@@ -614,8 +1277,8 @@ export const AuctionSetup: React.FC = () => {
                     Position / Role
                   </label>
                   <select
-                    value={newPlayerRole}
-                    onChange={(e) => setNewPlayerRole(e.target.value as PlayerRole)}
+                    value={editPlayerRole}
+                    onChange={(e) => setEditPlayerRole(e.target.value as PlayerRole)}
                     className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3 py-2 rounded border border-[#343D48] focus:outline-none"
                   >
                     <option value="Forward">Forward</option>
@@ -629,8 +1292,8 @@ export const AuctionSetup: React.FC = () => {
                     Assigned Pool
                   </label>
                   <select
-                    value={newPlayerPool}
-                    onChange={(e) => setNewPlayerPool(e.target.value as PlayerPool)}
+                    value={editPlayerPool}
+                    onChange={(e) => setEditPlayerPool(e.target.value as PlayerPool)}
                     className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3 py-2 rounded border border-[#343D48] focus:outline-none"
                   >
                     <option value="Pool A">Pool A</option>
@@ -638,25 +1301,160 @@ export const AuctionSetup: React.FC = () => {
                   </select>
                 </div>
               </div>
+              <PlayerPhotoField
+                previewUrl={editPlayerPhotoPreview}
+                onSelectFile={(file, preview) => {
+                  setEditPlayerPhotoFile(file);
+                  setEditPlayerPhotoPreview(preview);
+                }}
+                disabled={isSavingPlayer}
+              />
               <div className="flex items-center justify-end gap-3 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowAddPlayerModal(false)}
-                  className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors"
+                  disabled={isSavingPlayer}
+                  onClick={() => setEditingPlayer(null)}
+                  className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] text-sm font-bold transition-all duration-150 active:scale-95 shadow-md"
+                  disabled={isSavingPlayer}
+                  className="px-5 py-2 rounded bg-[#C7F36B] hover:bg-[#b8e75b] disabled:opacity-50 text-[#132200] text-sm font-bold transition-all duration-150 active:scale-95 shadow-md"
                 >
-                  Save Player
+                  {isSavingPlayer ? 'Saving...' : 'Save Changes'}
                 </button>
               </div>
             </form>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
+
+      {/* EDIT TEAM MODAL */}
+      <Modal
+        isOpen={Boolean(editingTeam)}
+        onClose={() => setEditingTeam(null)}
+        maxWidthClass="max-w-lg"
+        ariaLabel="Edit Team Details"
+        disableClose={isSavingTeam}
+      >
+        {editingTeam && (
+          <div className="p-6 overflow-y-auto custom-scrollbar">
+            <div className="flex items-center justify-between pb-3 border-b border-[#343D48] mb-4">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-[#C7F36B]">edit_note</span>
+                <h4 className="font-display text-2xl font-bold uppercase text-[#F4F5F0]">
+                  Edit Team Details
+                </h4>
+              </div>
+              <span className="font-mono text-xs px-2 py-0.5 rounded bg-[#101418] text-[#C7F36B] border border-[#343D48]">
+                {deriveTeamShortCode(editTeamName || editingTeam.name, editingTeam.shortCode)}
+              </span>
+            </div>
+
+            {editError && (
+              <div className="mb-4 bg-red-500/10 border border-red-500/40 rounded-lg p-3 text-red-300 text-xs font-mono flex items-center gap-2">
+                <span className="material-symbols-outlined text-sm text-red-400">error</span>
+                <span>{editError}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleSaveTeam} className="space-y-4">
+              <div>
+                <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                  Team Name <span className="text-[#C7F36B]">*</span>
+                </label>
+                <input
+                  required
+                  type="text"
+                  value={editTeamName}
+                  onChange={(e) => {
+                    setEditTeamName(e.target.value);
+                    if (editError) setEditError(null);
+                  }}
+                  placeholder="e.g. Ongole Guardians"
+                  className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-medium"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                    Captain Name <span className="text-[#C7F36B]">*</span>
+                  </label>
+                  <input
+                    required
+                    type="text"
+                    value={editCaptainName}
+                    onChange={(e) => {
+                      setEditCaptainName(e.target.value);
+                      if (editError) setEditError(null);
+                    }}
+                    placeholder="e.g. Akhil"
+                    className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-medium"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                    Captain Position <span className="text-[#C7F36B]">*</span>
+                  </label>
+                  <select
+                    value={editCaptainRole}
+                    onChange={(e) => setEditCaptainRole(e.target.value as PlayerRole)}
+                    className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-medium cursor-pointer"
+                  >
+                    <option value="Forward">Forward</option>
+                    <option value="Midfielder">Midfielder</option>
+                    <option value="Defender">Defender</option>
+                    <option value="Goalkeeper">Goalkeeper</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Read-Only Global Starting Purse Display */}
+              <div className="bg-[#181E24] p-3 rounded-lg border border-[#343D48] flex items-center justify-between">
+                <div>
+                  <span className="font-mono text-xs text-[#8E98A5] block">STARTING PURSE (GLOBAL)</span>
+                  <span className="text-[11px] font-mono text-[#8E98A5]/80">Configured uniformly in Auction Setup</span>
+                </div>
+                <span className="font-mono text-sm font-bold text-[#C7F36B]">
+                  ₹ {editingTeam.initialPurse.toLocaleString('en-IN')}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#343D48]">
+                <button
+                  type="button"
+                  disabled={isSavingTeam}
+                  onClick={() => setEditingTeam(null)}
+                  className="px-4 py-2 rounded-lg bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingTeam}
+                  className="px-5 py-2 rounded-lg bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] text-sm font-bold transition-all duration-150 active:scale-95 shadow-md flex items-center gap-2 disabled:opacity-50"
+                >
+                  {isSavingTeam ? (
+                    <>
+                      <span className="material-symbols-outlined text-base animate-spin">progress_activity</span>
+                      <span>Saving...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span className="material-symbols-outlined text-base">save</span>
+                      <span>Save Changes</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
+      </Modal>
     </main>
   );
 };

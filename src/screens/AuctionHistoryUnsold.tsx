@@ -1,39 +1,84 @@
 import React, { useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
+import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
 
 export const AuctionHistoryUnsold: React.FC = () => {
-  const { state } = useAuction();
+  const { state, activeSession } = useAuction();
   const [outcomeFilter, setOutcomeFilter] = useState<'all' | 'sold' | 'unsold'>('all');
   const [searchQuery, setSearchQuery] = useState('');
 
-  const unsoldCount = state.history.filter((h) => h.outcome === 'unsold').length;
-  const soldCount = state.history.filter((h) => h.outcome === 'sold').length;
+  const isDraftUnstarted = !activeSession || activeSession.status === 'draft';
+  const displayedHistory = isDraftUnstarted ? [] : state.history;
+
+  const unsoldCount = displayedHistory.filter((h) => h.outcome === 'unsold').length;
+  const soldCount = displayedHistory.filter((h) => h.outcome === 'sold').length;
+
+  const teamNames = state.teams.map((t) => t.name).filter(Boolean);
+  const formattedTeamsList =
+    !isDraftUnstarted && teamNames.length > 0
+      ? teamNames.length === 1
+        ? teamNames[0]
+        : `${teamNames.slice(0, -1).join(', ')}, and ${teamNames[teamNames.length - 1]}`
+      : 'the 5 participating franchises';
 
   // Filtered history based on outcome pills and search query
-  const filteredHistory = state.history.filter((item) => {
+  const filteredHistory = displayedHistory.filter((item) => {
     const matchesOutcome =
       outcomeFilter === 'all' || item.outcome === outcomeFilter;
     const q = searchQuery.toLowerCase().trim();
+    const pos = normalizePosition(item.role).toLowerCase();
     const matchesSearch =
       q === '' ||
       item.playerName.toLowerCase().includes(q) ||
       (item.winningTeam && item.winningTeam.toLowerCase().includes(q)) ||
-      (item.role && item.role.toLowerCase().includes(q));
+      (item.role && item.role.toLowerCase().includes(q)) ||
+      pos.includes(q);
     return matchesOutcome && matchesSearch;
   });
 
+  if (isDraftUnstarted) {
+    return (
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-24 pb-12 flex items-center justify-center">
+        <div className="bg-surface-card border border-surface-border rounded-2xl p-10 max-w-xl w-full text-center flex flex-col items-center gap-4 shadow-xl">
+          <div className="w-16 h-16 rounded-full bg-[#101418] border border-surface-border flex items-center justify-center text-accent-lime">
+            <span className="material-symbols-outlined text-3xl">history</span>
+          </div>
+          <h1 className="font-display text-3xl sm:text-4xl font-extrabold uppercase text-white tracking-tight">
+            Auction Has Not Started Yet
+          </h1>
+          <p className="font-mono text-sm text-text-muted leading-relaxed">
+            Settled lots, winning franchises, and unsold clearance records will appear here once you start the auction session in Auction Setup.
+          </p>
+          <Link
+            to="/setup"
+            className="mt-2 px-6 py-3 rounded-lg bg-accent-lime hover:bg-lime-dim text-[#101418] font-display text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md"
+          >
+            <span className="material-symbols-outlined text-xl">settings</span>
+            <span>Go to Auction Setup</span>
+          </Link>
+        </div>
+      </main>
+    );
+  }
+
   return (
-    <main className="w-full pt-20 pb-16 flex-1 px-4 sm:px-6 max-w-[1760px] mx-auto animate-page-fade">
+    <main className="w-full pt-20 pb-16 flex-1 px-4 sm:px-6 max-w-[1760px] mx-auto">
       {/* 2. TITLE & SUBTITLE */}
       <div className="py-6 flex flex-col md:flex-row md:items-end justify-between gap-4 border-b border-surface-border/50">
         <div>
-          <h1 className="font-display text-4xl sm:text-5xl font-extrabold uppercase tracking-tight text-white leading-none">
-            Auction History &amp; Unsold Records
-          </h1>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="font-display text-4xl sm:text-5xl font-extrabold uppercase tracking-tight text-white leading-none">
+              Auction History &amp; Unsold Records
+            </h1>
+            {activeSession && !isDraftUnstarted && (
+              <span className="px-3 py-1 rounded-lg bg-surface-card border border-surface-border font-mono text-xs font-bold uppercase text-accent-lime">
+                {activeSession.title}
+              </span>
+            )}
+          </div>
           <p className="font-body text-text-muted text-base mt-2 max-w-4xl">
-            Official transaction ledger of settled bouts across 5 franchises: Ongole
-            Guardians, Kadapa Blasters, Vizag City FC, Amaravati Emirates, and Godavari
-            United. Use filters to view sold lots or queued unsold records.
+            Official transaction ledger of settled bouts across 5 franchises: {formattedTeamsList}. Use filters to view sold lots or queued unsold records.
           </p>
         </div>
 
@@ -116,17 +161,18 @@ export const AuctionHistoryUnsold: React.FC = () => {
                 <tr className="border-b border-surface-border/70 bg-surface-dark/70 text-text-muted font-display text-xs uppercase tracking-wider">
                   <th className="py-3 px-4 font-bold">Lot #</th>
                   <th className="py-3 px-4 font-bold">Player Name</th>
+                  <th className="py-3 px-4 font-bold">Position</th>
                   <th className="py-3 px-4 font-bold">Pool</th>
                   <th className="py-3 px-4 font-bold">Outcome</th>
                   <th className="py-3 px-4 font-bold">Winning Team</th>
                   <th className="py-3 px-4 font-bold text-right">Final Price</th>
-                  <th className="py-3 px-4 font-bold text-right">Time</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-surface-border/40 font-body text-sm text-text-main">
                 {filteredHistory.length > 0 ? (
                   filteredHistory.map((item) => {
                     const isSold = item.outcome === 'sold';
+                    const normPosition = normalizePosition(item.role);
                     return (
                       <tr
                         key={item.id}
@@ -144,9 +190,15 @@ export const AuctionHistoryUnsold: React.FC = () => {
                           #{String(item.lotNumber).padStart(2, '0')}
                         </td>
                         <td className="py-3.5 px-4 font-semibold text-white">
-                          {item.playerName}{' '}
-                          <span className="font-normal text-xs text-text-muted ml-1">
-                            ({item.role})
+                          {item.playerName}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <span
+                            className={`inline-block px-2.5 py-0.5 rounded text-xs font-mono font-medium ${getPositionBadgeClass(
+                              normPosition
+                            )}`}
+                          >
+                            {normPosition}
                           </span>
                         </td>
                         <td className="py-3.5 px-4">
@@ -186,9 +238,6 @@ export const AuctionHistoryUnsold: React.FC = () => {
                           }`}
                         >
                           {isSold ? `₹ ${item.finalPrice?.toLocaleString('en-IN')}` : '—'}
-                        </td>
-                        <td className="py-3.5 px-4 text-right font-mono text-xs text-text-muted">
-                          {item.time}
                         </td>
                       </tr>
                     );

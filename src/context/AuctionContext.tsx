@@ -1,36 +1,55 @@
-import React, { createContext, useContext, useReducer } from 'react';
+import React, { createContext, useContext, useReducer, useEffect, useState, useCallback, useRef } from 'react';
 import {
   AuctionState,
   AuctionAction,
+  ActiveAuctionPool,
   Player,
-  AuctionHistoryItem,
-  BidHistoryEntry,
+  PlayerPool,
+  PlayerRole,
 } from '../types';
 import {
-  INITIAL_TEAMS,
-  CAPTAINS,
-  RETAINED_PLAYERS,
-  SQUAD_PLAYERS,
-  AUCTION_POOL_PLAYERS,
-  INITIAL_UNSOLD_QUEUE,
-  INITIAL_HISTORY,
-} from '../data/mockData';
+  teamService,
+  mapBalanceToTeam,
+  mapSquadMemberToPlayer,
+} from '../lib/teamService';
+import { auctionService, ActiveLotDetails } from '../lib/auctionService';
+import { deletePlayerPhoto } from '../lib/storageService';
+import { isSupabaseConfigured } from '../lib/supabaseClient';
+import { DbAuctionSession, DbPoolConfiguration, SessionStage } from '../types/database';
 
-const initialState: AuctionState = {
-  teams: INITIAL_TEAMS,
-  players: AUCTION_POOL_PLAYERS,
-  history: INITIAL_HISTORY,
-  activePool: 'Pool A',
-  currentLotId: null, // Starts clear until auctioneer draws next player
-  currentBid: 8000,
-  leadingTeam: null,
-  selectedBiddingTeam: 'Ongole Guardians',
-  poolABasePrice: 8000,
-  poolBBasePrice: 4000,
-  unsoldQueue: INITIAL_UNSOLD_QUEUE,
-  currentLotBids: [],
-  isLiveAuctionStarted: true,
-};
+function mapStageToActivePool(stage?: SessionStage | null): ActiveAuctionPool {
+  if (stage === 'pool_a_unsold') return 'Pool A Unsold';
+  if (stage === 'pool_b') return 'Pool B';
+  if (stage === 'pool_b_unsold') return 'Pool B Unsold';
+  if (stage === 'unsold_final' || stage === 'concluded') return 'Unsold';
+  return 'Pool A';
+}
+
+function getInitialAuctionState(): AuctionState {
+  return {
+    teams: [],
+    players: [],
+    captains: [],
+    retainedPlayers: [],
+    squadPlayers: [],
+    history: [],
+    activePool: 'Pool A',
+    currentLotId: null,
+    activeLot: null,
+    currentBid: 0,
+    leadingTeam: null,
+    selectedBiddingTeam: '',
+    poolABasePrice: 8000,
+    poolBBasePrice: 4000,
+    poolConfigs: [],
+    unsoldQueue: [],
+    currentLotBids: [],
+    isLiveAuctionStarted: false,
+    activeSessionId: null,
+    isDatabaseLoaded: false,
+    dbError: null,
+  };
+}
 
 function auctionReducer(state: AuctionState, action: AuctionAction): AuctionState {
   switch (action.type) {
@@ -40,264 +59,62 @@ function auctionReducer(state: AuctionState, action: AuctionAction): AuctionStat
         selectedBiddingTeam: action.payload,
       };
 
-    case 'DRAW_NEXT_PLAYER': {
-      if (state.activePool === 'Unsold') {
-        if (state.unsoldQueue.length === 0) {
-          return state;
-        }
-        const [nextPlayerId, ...remainingQueue] = state.unsoldQueue;
-        const player = state.players.find((p) => p.id === nextPlayerId);
-        if (!player) return state;
+    case 'HYDRATE_DATABASE_STATE': {
+      const nextTeams = action.payload.teams;
+      const hasCurrentSelected =
+        state.selectedBiddingTeam &&
+        nextTeams.some((t) => t.name === state.selectedBiddingTeam || t.id === state.selectedBiddingTeam);
 
+      return {
+        ...state,
+        activeSessionId: action.payload.sessionId,
+        activePool: action.payload.activePool,
+        isLiveAuctionStarted: action.payload.isLiveAuctionStarted,
+        isDatabaseLoaded: true,
+        dbError: null,
+        teams: nextTeams,
+        players: action.payload.players,
+        captains: action.payload.captains,
+        retainedPlayers: action.payload.retainedPlayers,
+        squadPlayers: action.payload.squadPlayers,
+        history: action.payload.history,
+        unsoldQueue: action.payload.unsoldQueue,
+        poolConfigs: action.payload.poolConfigs,
+        poolABasePrice: action.payload.poolABasePrice,
+        poolBBasePrice: action.payload.poolBBasePrice,
+        selectedBiddingTeam: hasCurrentSelected
+          ? state.selectedBiddingTeam
+          : nextTeams[0]?.name || '',
+      };
+    }
+
+    case 'SET_DATABASE_ERROR':
+      return {
+        ...state,
+        dbError: action.payload,
+      };
+
+    case 'SET_ACTIVE_LOT': {
+      const lot = action.payload;
+      if (!lot) {
         return {
           ...state,
-          currentLotId: player.id,
-          currentBid: player.basePrice,
+          activeLot: null,
+          currentLotId: null,
+          currentBid: 0,
           leadingTeam: null,
           currentLotBids: [],
-          unsoldQueue: remainingQueue,
         };
       }
-
-      // Regular pool draw: randomly select one eligible player from the active pool
-      const eligible = state.players.filter(
-        (p) => p.pool === state.activePool && p.status === 'available'
-      );
-
-      if (eligible.length === 0) {
-        return state;
-      }
-
-      const randomIndex = Math.floor(Math.random() * eligible.length);
-      const drawnPlayer = eligible[randomIndex];
-
       return {
         ...state,
-        currentLotId: drawnPlayer.id,
-        currentBid: drawnPlayer.basePrice,
-        leadingTeam: null,
-        currentLotBids: [],
+        activeLot: lot,
+        currentLotId: lot.player?.id || lot.id,
+        currentBid: lot.currentBid,
+        leadingTeam: lot.leadingTeamName || null,
+        currentLotBids: lot.bids || [],
       };
     }
-
-    case 'RECORD_BID': {
-      const now = new Date();
-      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(
-        now.getMinutes()
-      ).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-
-      const newBidEntry: BidHistoryEntry = {
-        id: `bid-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`,
-        bidAmount: action.payload.amount,
-        teamName: action.payload.team,
-        timestamp: timeStr,
-      };
-
-      return {
-        ...state,
-        currentBid: action.payload.amount,
-        leadingTeam: action.payload.team,
-        currentLotBids: [...state.currentLotBids, newBidEntry],
-      };
-    }
-
-    case 'MARK_SOLD': {
-      if (!state.currentLotId) return state;
-      const currentLot = state.players.find((p) => p.id === state.currentLotId);
-      if (!currentLot) return state;
-
-      const now = new Date();
-      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(
-        now.getMinutes()
-      ).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-
-      // Update team budget
-      const updatedTeams = state.teams.map((t) => {
-        if (t.name === action.payload.team) {
-          const newSpent = t.spentPurse + action.payload.amount;
-          return {
-            ...t,
-            spentPurse: newSpent,
-            remainingPurse: t.initialPurse - newSpent,
-            squadCount: t.squadCount + 1,
-          };
-        }
-        return t;
-      });
-
-      // Update player status and record bid history
-      const updatedPlayers = state.players.map((p) => {
-        if (p.id === state.currentLotId) {
-          return {
-            ...p,
-            status: 'sold' as const,
-            soldPrice: action.payload.amount,
-            winningTeam: action.payload.team,
-            soldTime: timeStr,
-            bidHistory: state.currentLotBids,
-          };
-        }
-        return p;
-      });
-
-      const newHistoryItem: AuctionHistoryItem = {
-        id: `h-${Date.now()}`,
-        lotNumber: currentLot.lotNumber,
-        playerName: currentLot.name,
-        role: currentLot.role,
-        pool: state.activePool === 'Unsold' ? 'Final Unsold' : currentLot.pool,
-        outcome: 'sold',
-        winningTeam: action.payload.team,
-        finalPrice: action.payload.amount,
-        time: timeStr,
-      };
-
-      // Clear current lot area and reset bidding
-      return {
-        ...state,
-        teams: updatedTeams,
-        players: updatedPlayers,
-        history: [newHistoryItem, ...state.history],
-        currentLotId: null,
-        currentBid: 0,
-        leadingTeam: null,
-        currentLotBids: [],
-      };
-    }
-
-    case 'MARK_UNSOLD': {
-      if (!state.currentLotId) return state;
-      const currentLot = state.players.find((p) => p.id === state.currentLotId);
-      if (!currentLot) return state;
-
-      const now = new Date();
-      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(
-        now.getMinutes()
-      ).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
-
-      const updatedPlayers = state.players.map((p) => {
-        if (p.id === state.currentLotId) {
-          return {
-            ...p,
-            status: 'unsold' as const,
-          };
-        }
-        return p;
-      });
-
-      const newHistoryItem: AuctionHistoryItem = {
-        id: `h-${Date.now()}`,
-        lotNumber: currentLot.lotNumber,
-        playerName: currentLot.name,
-        role: currentLot.role,
-        pool: state.activePool === 'Unsold' ? 'Final Unsold' : currentLot.pool,
-        outcome: 'unsold',
-        time: timeStr,
-      };
-
-      // Push to unsold queue in FIFO order
-      const newQueue = [...state.unsoldQueue, currentLot.id];
-
-      // Clear current lot area
-      return {
-        ...state,
-        players: updatedPlayers,
-        history: [newHistoryItem, ...state.history],
-        unsoldQueue: newQueue,
-        currentLotId: null,
-        currentBid: 0,
-        leadingTeam: null,
-        currentLotBids: [],
-      };
-    }
-
-    case 'PROCEED_TO_POOL_B':
-      return {
-        ...state,
-        activePool: 'Pool B',
-        currentLotId: null,
-        currentBid: state.poolBBasePrice,
-        leadingTeam: null,
-        currentLotBids: [],
-      };
-
-    case 'START_UNSOLD_AUCTION':
-      return {
-        ...state,
-        activePool: 'Unsold',
-        currentLotId: null,
-        currentBid: 0,
-        leadingTeam: null,
-        currentLotBids: [],
-      };
-
-    case 'UPDATE_POOL_PRICE': {
-      const { pool, price } = action.payload;
-      const isPoolA = pool === 'Pool A';
-      const updatedPlayers = state.players.map((p) => {
-        if (p.pool === pool && p.status === 'available') {
-          return { ...p, basePrice: price };
-        }
-        return p;
-      });
-
-      return {
-        ...state,
-        poolABasePrice: isPoolA ? price : state.poolABasePrice,
-        poolBBasePrice: !isPoolA ? price : state.poolBBasePrice,
-        players: updatedPlayers,
-      };
-    }
-
-    case 'UPDATE_PLAYER_POOL': {
-      const updatedPlayers = state.players.map((p) => {
-        if (p.id === action.payload.playerId) {
-          const newPrice =
-            action.payload.pool === 'Pool A'
-              ? state.poolABasePrice
-              : state.poolBBasePrice;
-          return {
-            ...p,
-            pool: action.payload.pool,
-            basePrice: newPrice,
-          };
-        }
-        return p;
-      });
-
-      return {
-        ...state,
-        players: updatedPlayers,
-      };
-    }
-
-    case 'ADD_PLAYER': {
-      const newPlayer: Player = {
-        ...action.payload,
-        id: `p-${Date.now()}`,
-        status: 'available',
-      };
-      return {
-        ...state,
-        players: [...state.players, newPlayer],
-      };
-    }
-
-    case 'REMOVE_PLAYER': {
-      return {
-        ...state,
-        players: state.players.filter((p) => p.id !== action.payload),
-      };
-    }
-
-    case 'START_AUCTION':
-      return {
-        ...state,
-        isLiveAuctionStarted: true,
-      };
-
-    case 'RESET_AUCTION':
-      return initialState;
 
     default:
       return state;
@@ -310,7 +127,76 @@ interface AuctionContextType {
   captains: Player[];
   retainedPlayers: Player[];
   squadPlayers: Player[];
-  allSquadMembersForTeam: (teamName: string) => Player[];
+  stagingPlayers: Player[];
+  allSquadMembersForTeam: (teamIdentifier: string) => Player[];
+  isLoading: boolean;
+  error: string | null;
+  activeSession: DbAuctionSession | null;
+  activeLot: ActiveLotDetails | null;
+  poolConfigs: DbPoolConfiguration[];
+  setupInitialPurse: number;
+  poolAUnsoldQueue: string[];
+  poolBUnsoldQueue: string[];
+  drawNextPlayer: () => Promise<ActiveLotDetails>;
+  refreshActiveLot: () => Promise<ActiveLotDetails | null>;
+  markLotSold: (lotId: string, winningTeamId: string, finalPrice: number) => Promise<any>;
+  markLotUnsold: (lotId: string) => Promise<any>;
+  recordBid: (lotId: string, teamId: string, amount: number) => Promise<any>;
+  createPlayer: (payload: {
+    name: string;
+    role: PlayerRole;
+    pool: PlayerPool;
+    roleDetail?: string;
+    dept?: string;
+    photoUrl?: string | null;
+    photoPath?: string | null;
+  }) => Promise<any>;
+  updatePlayer: (
+    playerId: string,
+    payload: Partial<{
+      name: string;
+      role: PlayerRole;
+      pool: PlayerPool;
+      roleDetail: string;
+      dept: string;
+      photoUrl: string | null;
+      photoPath: string | null;
+    }>
+  ) => Promise<void>;
+  deletePlayer: (playerId: string) => Promise<void>;
+  updatePoolConfigurations: (
+    configurations: Array<{
+      poolName: 'Pool A' | 'Pool B' | 'Unsold Final';
+      basePrice: number;
+      minBidIncrement: number;
+    }>
+  ) => Promise<void>;
+  startSession: () => Promise<void>;
+  pauseSession: () => Promise<void>;
+  resumeSession: () => Promise<void>;
+  stopSession: () => Promise<void>;
+  transitionStage: (nextStage: SessionStage) => Promise<void>;
+  updateSessionInitialPurse: (initialPursePerTeam: number) => Promise<void>;
+  addRetainedPlayer: (
+    teamId: string,
+    payload: {
+      name: string;
+      role: PlayerRole;
+      photoPath?: string | null;
+      playerId?: string | null;
+    }
+  ) => Promise<void>;
+  removeRetainedPlayer: (teamId: string, playerId: string) => Promise<void>;
+  createAndStartNewSession: (payload?: { title?: string; seasonLabel?: string }) => Promise<void>;
+  emergencyRemoveStagedPlayers: () => Promise<{
+    deletedCount: number;
+    preservedProtectedCount: number;
+  }>;
+  resetEntireAuctionData: () => Promise<{
+    freshSessionId: string;
+    deletedPhotoCount: number;
+  }>;
+  refreshData: () => Promise<void>;
 }
 
 const AuctionContext = createContext<AuctionContextType | undefined>(undefined);
@@ -318,22 +204,410 @@ const AuctionContext = createContext<AuctionContextType | undefined>(undefined);
 export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
   children,
 }) => {
-  const [state, dispatch] = useReducer(auctionReducer, initialState);
+  const [state, dispatch] = useReducer(auctionReducer, undefined, getInitialAuctionState);
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [error, setError] = useState<string | null>(null);
+  const [activeSession, setActiveSession] = useState<DbAuctionSession | null>(null);
+  const [setupInitialPurse, setSetupInitialPurse] = useState<number>(100000);
+  const [poolAUnsoldQueue, setPoolAUnsoldQueue] = useState<string[]>([]);
+  const [poolBUnsoldQueue, setPoolBUnsoldQueue] = useState<string[]>([]);
+  const [stagingPlayers, setStagingPlayers] = useState<Player[]>([]);
 
-  // Helper to fetch complete roster for a team (Captain + Retained + Sold in auction)
-  const allSquadMembersForTeam = (teamName: string): Player[] => {
-    const captain = CAPTAINS.find((c) => c.winningTeam === teamName);
-    const retained = RETAINED_PLAYERS.filter((r) => r.winningTeam === teamName);
-    const preSquad = SQUAD_PLAYERS.filter((s) => s.winningTeam === teamName);
-    const dynamicSold = state.players.filter(
-      (p) => p.status === 'sold' && p.winningTeam === teamName
-    );
+  const requestIdRef = useRef<number>(0);
+  const inFlightPromiseRef = useRef<Promise<void> | null>(null);
+
+  const loadDatabaseData = useCallback(async (force: boolean = false): Promise<void> => {
+    if (!force && inFlightPromiseRef.current) {
+      return inFlightPromiseRef.current;
+    }
+
+    const currentRequestId = ++requestIdRef.current;
+    setIsLoading(true);
+    setError(null);
+
+    if (!isSupabaseConfigured()) {
+      const msg = 'Supabase environment variables (VITE_SUPABASE_URL, VITE_SUPABASE_ANON_KEY) are not configured.';
+      if (currentRequestId === requestIdRef.current) {
+        setError(msg);
+        dispatch({ type: 'SET_DATABASE_ERROR', payload: msg });
+        setIsLoading(false);
+      }
+      return;
+    }
+
+    const task = (async () => {
+      try {
+        const session = await teamService.getActiveSession();
+
+        if (currentRequestId !== requestIdRef.current) return;
+
+        if (!session) {
+          const msg = 'No active auction session found in database.';
+          setActiveSession(null);
+          setError(msg);
+          dispatch({
+            type: 'HYDRATE_DATABASE_STATE',
+            payload: {
+              sessionId: null,
+              activePool: 'Pool A',
+              isLiveAuctionStarted: false,
+              teams: [],
+              players: [],
+              captains: [],
+              retainedPlayers: [],
+              squadPlayers: [],
+              history: [],
+              unsoldQueue: [],
+              poolConfigs: [],
+              poolABasePrice: 8000,
+              poolBBasePrice: 4000,
+            },
+          });
+          dispatch({ type: 'SET_DATABASE_ERROR', payload: msg });
+          return;
+        }
+
+        setActiveSession(session);
+
+        const [rawBalances, rawSquads, activeLot, players, stagedPlayers, lotHistoryRes, poolConfigs, setupSettings] =
+          await Promise.all([
+            teamService.getTeamPurseBalances(session.id),
+            teamService.getSquadMembers(session.id),
+            auctionService.getActiveLot(session.id).catch((err) => {
+              console.warn('[AuctionContext] Could not fetch active lot:', err);
+              return null;
+            }),
+            auctionService.getPlayers(session.id),
+            auctionService.getStagingPlayers(session.id).catch((err) => {
+              console.error('[AuctionContext] Failed to fetch staging players:', err);
+              return [];
+            }),
+            auctionService.getLotHistory(session.id),
+            auctionService.getPoolConfigurations(session.id),
+            auctionService.getSetupSettings().catch(() => ({ initialPursePerTeam: 100000 })),
+          ]);
+
+        if (currentRequestId !== requestIdRef.current) return;
+
+        setStagingPlayers(stagedPlayers);
+        setSetupInitialPurse(Number(setupSettings.initialPursePerTeam || 100000));
+        setPoolAUnsoldQueue(lotHistoryRes.poolAUnsoldQueue);
+        setPoolBUnsoldQueue(lotHistoryRes.poolBUnsoldQueue);
+
+        const mappedTeams = rawBalances.map(mapBalanceToTeam);
+        const mappedSquadPlayers = rawSquads.map(mapSquadMemberToPlayer);
+        const mappedCaptains = mappedSquadPlayers.filter((p) => p.isCaptain);
+        const mappedRetained = mappedSquadPlayers.filter((p) => p.isRetained);
+
+        const poolAConfig = poolConfigs.find((c) => c.pool_name === 'Pool A');
+        const poolBConfig = poolConfigs.find((c) => c.pool_name === 'Pool B');
+
+        dispatch({
+          type: 'HYDRATE_DATABASE_STATE',
+          payload: {
+            sessionId: session.id,
+            activePool: mapStageToActivePool(session.active_stage),
+            isLiveAuctionStarted: Boolean(session.is_live_started || session.status === 'live'),
+            teams: mappedTeams,
+            players,
+            captains: mappedCaptains,
+            retainedPlayers: mappedRetained,
+            squadPlayers: mappedSquadPlayers,
+            history: lotHistoryRes.history,
+            unsoldQueue: lotHistoryRes.unsoldQueue,
+            poolConfigs,
+            poolABasePrice: poolAConfig ? Number(poolAConfig.base_price) : 8000,
+            poolBBasePrice: poolBConfig ? Number(poolBConfig.base_price) : 4000,
+          },
+        });
+        dispatch({
+          type: 'SET_ACTIVE_LOT',
+          payload: activeLot,
+        });
+        setError(null);
+      } catch (err: any) {
+        if (currentRequestId !== requestIdRef.current) return;
+        console.error('Failed to hydrate auction state from Supabase:', err);
+        const msg = err?.message || 'Failed to retrieve auction data from database.';
+        setError(msg);
+        dispatch({ type: 'SET_DATABASE_ERROR', payload: msg });
+      } finally {
+        if (currentRequestId === requestIdRef.current) {
+          setIsLoading(false);
+          inFlightPromiseRef.current = null;
+        }
+      }
+    })();
+
+    inFlightPromiseRef.current = task;
+    return task;
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.removeItem('osl_auction_state');
+    } catch {
+      // Ignore storage cleanup errors
+    }
+    loadDatabaseData();
+  }, [loadDatabaseData]);
+
+  const drawNextPlayer = useCallback(async (): Promise<ActiveLotDetails> => {
+    const sessId = activeSession?.id || state.activeSessionId;
+    if (!sessId) {
+      throw new Error('No active auction session found to draw next player.');
+    }
+    const lot = await auctionService.drawNextPlayer(sessId);
+    await loadDatabaseData(true);
+    return lot;
+  }, [activeSession?.id, state.activeSessionId, loadDatabaseData]);
+
+  const refreshActiveLot = useCallback(async (): Promise<ActiveLotDetails | null> => {
+    const sessId = activeSession?.id || state.activeSessionId;
+    if (!sessId) return null;
+    const lot = await auctionService.getActiveLot(sessId);
+    dispatch({ type: 'SET_ACTIVE_LOT', payload: lot });
+    return lot;
+  }, [activeSession?.id, state.activeSessionId]);
+
+  const markLotSold = useCallback(
+    async (lotId: string, winningTeamId: string, finalPrice: number) => {
+      const res = await auctionService.markLotSold(lotId, winningTeamId, finalPrice);
+      dispatch({ type: 'SET_ACTIVE_LOT', payload: null });
+      await loadDatabaseData(true);
+      return res;
+    },
+    [loadDatabaseData]
+  );
+
+  const markLotUnsold = useCallback(
+    async (lotId: string) => {
+      const res = await auctionService.markLotUnsold(lotId);
+      dispatch({ type: 'SET_ACTIVE_LOT', payload: null });
+      await loadDatabaseData(true);
+      return res;
+    },
+    [loadDatabaseData]
+  );
+
+  const recordBid = useCallback(
+    async (lotId: string, teamId: string, amount: number) => {
+      const res = await auctionService.recordBid(lotId, teamId, amount);
+      await refreshActiveLot();
+      return res;
+    },
+    [refreshActiveLot]
+  );
+
+  const createPlayer = useCallback(
+    async (payload: {
+      name: string;
+      role: PlayerRole;
+      pool: PlayerPool;
+      roleDetail?: string;
+      dept?: string;
+      photoUrl?: string | null;
+      photoPath?: string | null;
+    }) => {
+      const res = await auctionService.createPlayer(payload);
+      await loadDatabaseData(true);
+      return res?.player;
+    },
+    [loadDatabaseData]
+  );
+
+  const updatePlayer = useCallback(
+    async (
+      playerId: string,
+      payload: Partial<{
+        name: string;
+        role: PlayerRole;
+        pool: PlayerPool;
+        roleDetail: string;
+        dept: string;
+        photoUrl: string | null;
+        photoPath: string | null;
+      }>
+    ) => {
+      await auctionService.updatePlayer(playerId, payload);
+      await loadDatabaseData(true);
+    },
+    [loadDatabaseData]
+  );
+
+  const deletePlayer = useCallback(
+    async (playerId: string) => {
+      const res = await auctionService.deletePlayer(playerId);
+      if (res?.deletedPhotoPath) {
+        await deletePlayerPhoto(res.deletedPhotoPath);
+      }
+      await loadDatabaseData(true);
+    },
+    [loadDatabaseData]
+  );
+
+  const updatePoolConfigurations = useCallback(
+    async (
+      configurations: Array<{
+        poolName: 'Pool A' | 'Pool B' | 'Unsold Final';
+        basePrice: number;
+        minBidIncrement: number;
+      }>
+    ) => {
+      const sessId = activeSession?.id || state.activeSessionId;
+      if (!sessId) throw new Error('No active auction session found.');
+      await auctionService.updatePoolConfigurations(sessId, configurations);
+      await loadDatabaseData(true);
+    },
+    [activeSession?.id, state.activeSessionId, loadDatabaseData]
+  );
+
+  const startSession = useCallback(async () => {
+    const sessId = activeSession?.id || state.activeSessionId;
+    if (!sessId) throw new Error('No active auction session found.');
+    await auctionService.startSession(sessId);
+    await loadDatabaseData(true);
+  }, [activeSession?.id, state.activeSessionId, loadDatabaseData]);
+
+  const pauseSession = useCallback(async () => {
+    const sessId = activeSession?.id || state.activeSessionId;
+    if (!sessId) throw new Error('No active auction session found.');
+    await auctionService.pauseSession(sessId);
+    await loadDatabaseData(true);
+  }, [activeSession?.id, state.activeSessionId, loadDatabaseData]);
+
+  const resumeSession = useCallback(async () => {
+    const sessId = activeSession?.id || state.activeSessionId;
+    if (!sessId) throw new Error('No active auction session found.');
+    await auctionService.resumeSession(sessId);
+    await loadDatabaseData(true);
+  }, [activeSession?.id, state.activeSessionId, loadDatabaseData]);
+
+  const stopSession = useCallback(async () => {
+    const sessId = activeSession?.id || state.activeSessionId;
+    if (!sessId) throw new Error('No active auction session found.');
+    await auctionService.stopSession(sessId);
+    await loadDatabaseData(true);
+  }, [activeSession?.id, state.activeSessionId, loadDatabaseData]);
+
+  const transitionStage = useCallback(
+    async (nextStage: SessionStage) => {
+      const sessId = activeSession?.id || state.activeSessionId;
+      if (!sessId) throw new Error('No active auction session found.');
+      await auctionService.transitionStage(sessId, nextStage);
+      await loadDatabaseData(true);
+    },
+    [activeSession?.id, state.activeSessionId, loadDatabaseData]
+  );
+
+  const updateSessionInitialPurse = useCallback(
+    async (initialPursePerTeam: number) => {
+      const updated = await auctionService.updateSetupSettings(initialPursePerTeam);
+      setSetupInitialPurse(Number(updated.initialPursePerTeam));
+    },
+    []
+  );
+
+  const addRetainedPlayer = useCallback(
+    async (
+      teamId: string,
+      payload: {
+        name: string;
+        role: PlayerRole;
+        photoPath?: string | null;
+        playerId?: string | null;
+      }
+    ) => {
+      const sessId = activeSession?.id || state.activeSessionId;
+      if (!sessId) throw new Error('No active auction session found.');
+      await auctionService.addRetainedPlayer(teamId, {
+        sessionId: sessId,
+        ...payload,
+      });
+      await loadDatabaseData(true);
+    },
+    [activeSession?.id, state.activeSessionId, loadDatabaseData]
+  );
+
+  const removeRetainedPlayer = useCallback(
+    async (teamId: string, playerId: string) => {
+      const sessId = activeSession?.id || state.activeSessionId;
+      if (!sessId) throw new Error('No active auction session found.');
+      await auctionService.removeRetainedPlayer(teamId, playerId, sessId);
+      await loadDatabaseData(true);
+    },
+    [activeSession?.id, state.activeSessionId, loadDatabaseData]
+  );
+
+  const createAndStartNewSession = useCallback(
+    async (payload?: { title?: string; seasonLabel?: string }) => {
+      await auctionService.createAndStartNewSession(payload);
+      await loadDatabaseData(true);
+    },
+    [loadDatabaseData]
+  );
+
+  const emergencyRemoveStagedPlayers = useCallback(async () => {
+    const res = await auctionService.emergencyRemoveStagedPlayers();
+    if (Array.isArray(res.deletedPhotoPaths)) {
+      await Promise.all(res.deletedPhotoPaths.map((p) => deletePlayerPhoto(p)));
+    }
+    await loadDatabaseData(true);
+    return {
+      deletedCount: res.deletedCount,
+      preservedProtectedCount: res.preservedProtectedCount,
+    };
+  }, [loadDatabaseData]);
+
+  const resetEntireAuctionData = useCallback(async () => {
+    try {
+      const res = await auctionService.resetEntireAuctionData();
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('osl_auction_state');
+      }
+      setPoolAUnsoldQueue([]);
+      setPoolBUnsoldQueue([]);
+      setStagingPlayers([]);
+      await loadDatabaseData(true);
+      return {
+        freshSessionId: res.freshSessionId,
+        deletedPhotoCount: res.deletedPhotoCount,
+      };
+    } catch (err) {
+      // Refresh state even on partial storage failure so stale DB records never reappear
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('osl_auction_state');
+      }
+      await loadDatabaseData(true).catch(() => {});
+      throw err;
+    }
+  }, [loadDatabaseData]);
+
+  const allSquadMembersForTeam = (teamIdentifier: string): Player[] => {
+    if (!teamIdentifier) return [];
+
+    const normalized = teamIdentifier.trim().toLowerCase();
+    const matchTeam = (p: Player) =>
+      p.teamId === teamIdentifier ||
+      (p.winningTeam && p.winningTeam.trim().toLowerCase() === normalized);
+
+    const captain = state.captains.find(matchTeam);
+    const retained = state.retainedPlayers.filter(matchTeam);
+    const preSquad = state.squadPlayers.filter(matchTeam);
 
     const members: Player[] = [];
-    if (captain) members.push(captain);
-    members.push(...retained);
-    members.push(...preSquad);
-    members.push(...dynamicSold);
+    const seenIds = new Set<string>();
+
+    const addMember = (p: Player) => {
+      if (!seenIds.has(p.id)) {
+        seenIds.add(p.id);
+        members.push(p);
+      }
+    };
+
+    if (captain) addMember(captain);
+    retained.forEach(addMember);
+    preSquad.forEach(addMember);
 
     return members;
   };
@@ -343,10 +617,40 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
       value={{
         state,
         dispatch,
-        captains: CAPTAINS,
-        retainedPlayers: RETAINED_PLAYERS,
-        squadPlayers: SQUAD_PLAYERS,
+        captains: state.captains,
+        retainedPlayers: state.retainedPlayers,
+        squadPlayers: state.squadPlayers,
+        stagingPlayers,
         allSquadMembersForTeam,
+        isLoading,
+        error,
+        activeSession,
+        activeLot: state.activeLot || null,
+        poolConfigs: state.poolConfigs,
+        setupInitialPurse,
+        poolAUnsoldQueue,
+        poolBUnsoldQueue,
+        drawNextPlayer,
+        refreshActiveLot,
+        markLotSold,
+        markLotUnsold,
+        recordBid,
+        createPlayer,
+        updatePlayer,
+        deletePlayer,
+        updatePoolConfigurations,
+        startSession,
+        pauseSession,
+        resumeSession,
+        stopSession,
+        transitionStage,
+        updateSessionInitialPurse,
+        addRetainedPlayer,
+        removeRetainedPlayer,
+        createAndStartNewSession,
+        emergencyRemoveStagedPlayers,
+        resetEntireAuctionData,
+        refreshData: () => loadDatabaseData(true),
       }}
     >
       {children}
@@ -357,7 +661,7 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
 export function useAuction() {
   const context = useContext(AuctionContext);
   if (!context) {
-    throw new Error('useAuction must be used within an AuctionProvider');
+    throw new Error('useAuction must be used within an Auth/AuctionProvider');
   }
   return context;
 }

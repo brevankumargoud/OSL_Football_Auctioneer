@@ -1,13 +1,65 @@
 import React, { useState, useEffect } from 'react';
+import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
+import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
+import { resolvePlayerPhotoUrl } from '../lib/storageService';
+import { Modal } from '../components/Modal';
+import { PlayerDossierModal } from '../components/PlayerDossierModal';
+import { AuctionHistoryItem } from '../types';
 
 export const LiveAuctionRoom: React.FC = () => {
-  const { state, dispatch } = useAuction();
+  const {
+    state,
+    dispatch,
+    activeSession,
+    drawNextPlayer,
+    activeLot,
+    markLotSold,
+    markLotUnsold,
+    recordBid,
+    transitionStage,
+    stopSession,
+    poolAUnsoldQueue,
+    poolBUnsoldQueue,
+  } = useAuction();
 
-  // Find the current active lot player (if any)
-  const currentLot = state.currentLotId
-    ? state.players.find((p) => p.id === state.currentLotId) || null
+  const [isDrawing, setIsDrawing] = useState<boolean>(false);
+  const [isSettling, setIsSettling] = useState<boolean>(false);
+  const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
+  const [isStoppingSession, setIsStoppingSession] = useState<boolean>(false);
+  const [showStopSessionModal, setShowStopSessionModal] = useState<boolean>(false);
+  const [drawError, setDrawError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [imgFailed, setImgFailed] = useState<boolean>(false);
+  const [inspectedHistoryItem, setInspectedHistoryItem] = useState<AuctionHistoryItem | null>(null);
+
+  // Authoritative current active lot player: derives exclusively from database activeLot
+  // No fallback to mock players - if activeLot is null, block remains blank
+  const currentLot = activeLot?.player
+    ? {
+        id: activeLot.player.id,
+        lotNumber: activeLot.lotNumber,
+        name: activeLot.player.name,
+        role: activeLot.player.role,
+        roleDetail: activeLot.player.roleDetail || `${activeLot.player.role}`,
+        pool: activeLot.player.pool,
+        basePrice: activeLot.basePrice,
+        dept: activeLot.player.dept || 'OSL Athlete',
+        photoUrl: resolvePlayerPhotoUrl(activeLot.player.photoPath, activeLot.player.photoUrl),
+        status: 'available' as const,
+        isCaptain: false,
+        isRetained: false,
+      }
     : null;
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [currentLot?.id, currentLot?.photoUrl]);
+
+  // PHASE 3: Five most recently auctioned players (both sold and unsold), sorted by finalization time newest first
+  const recentlyAuctioned = [...state.history]
+    .sort((a, b) => (b.finalizedAt || 0) - (a.finalizedAt || 0))
+    .slice(0, 5);
 
   // Local state for bid input and modal
   const [bidInputValue, setBidInputValue] = useState<string>('10,500');
@@ -27,11 +79,15 @@ export const LiveAuctionRoom: React.FC = () => {
 
   // Sync bid input whenever a new lot is drawn or bid changes
   useEffect(() => {
-    if (currentLot) {
-      const nextSuggested = state.currentBid + (state.currentBid >= 10000 ? 2500 : 1000);
-      setBidInputValue(nextSuggested.toLocaleString('en-IN'));
+    if (currentLot && activeLot) {
+      if (!activeLot.leadingTeamId) {
+        setBidInputValue(activeLot.basePrice.toLocaleString('en-IN'));
+      } else {
+        const nextSuggested = state.currentBid + (state.currentBid >= 10000 ? 2500 : 1000);
+        setBidInputValue(nextSuggested.toLocaleString('en-IN'));
+      }
     }
-  }, [currentLot?.id, state.currentBid]);
+  }, [currentLot?.id, activeLot?.leadingTeamId, activeLot?.basePrice, state.currentBid]);
 
   // Quick increment handler
   const handleAddIncrement = (val: number) => {
@@ -40,25 +96,38 @@ export const LiveAuctionRoom: React.FC = () => {
     setBidInputValue(newVal.toLocaleString('en-IN'));
   };
 
-  // Record Bid handler
-  const handleRecordBid = () => {
-    if (!currentLot) return;
+  // Authoritative database bid recording handler
+  const handleRecordBid = async () => {
+    if (!currentLot || !activeLot) return;
+    setActionError(null);
     const numeric = parseInt(bidInputValue.replace(/,/g, ''), 10);
-    if (isNaN(numeric) || numeric <= state.currentBid) {
-      alert(
-        `Bid amount must be greater than current bid (₹${state.currentBid.toLocaleString(
-          'en-IN'
-        )}).`
+    if (isNaN(numeric) || numeric <= 0) {
+      setActionError('Please enter a valid positive bid amount.');
+      return;
+    }
+    if (activeLot.leadingTeamId && numeric <= state.currentBid) {
+      setActionError(
+        `Bid amount must be greater than current bid (₹${state.currentBid.toLocaleString('en-IN')}).`
       );
       return;
     }
-    dispatch({
-      type: 'RECORD_BID',
-      payload: { amount: numeric, team: state.selectedBiddingTeam },
-    });
-    // Auto increment next bid field
-    setBidInputValue((numeric + (numeric >= 20000 ? 5000 : 2500)).toLocaleString('en-IN'));
-    showFeedback(`Bid recorded: ₹${numeric.toLocaleString('en-IN')} by ${state.selectedBiddingTeam}`);
+
+    const targetTeam = state.teams.find(
+      (t) => t.name === state.selectedBiddingTeam || t.id === state.selectedBiddingTeam
+    );
+    if (!targetTeam) {
+      setActionError(`Could not find matching franchise for "${state.selectedBiddingTeam}".`);
+      return;
+    }
+
+    try {
+      await recordBid(activeLot.id, targetTeam.id, numeric);
+      setBidInputValue((numeric + (numeric >= 20000 ? 5000 : 2500)).toLocaleString('en-IN'));
+      showFeedback(`Bid recorded: ₹${numeric.toLocaleString('en-IN')} by ${targetTeam.name}`);
+    } catch (err: any) {
+      console.error('Failed to record bid to database:', err);
+      setActionError(err.message || 'Failed to record bid to database.');
+    }
   };
 
   const showFeedback = (msg: string) => {
@@ -66,56 +135,163 @@ export const LiveAuctionRoom: React.FC = () => {
     setTimeout(() => setFeedbackMessage(null), 3000);
   };
 
-  // Confirm hammer action
-  const handleConfirmAction = () => {
-    if (!modalAction || !currentLot) return;
-
-    if (modalAction === 'SOLD') {
-      const winningTeam = state.leadingTeam || state.selectedBiddingTeam;
-      dispatch({
-        type: 'MARK_SOLD',
-        payload: {
-          team: winningTeam,
-          amount: state.currentBid,
-        },
-      });
-      showFeedback(`Lot #${currentLot.lotNumber} (${currentLot.name}) marked SOLD to ${winningTeam}!`);
-    } else {
-      dispatch({
-        type: 'MARK_UNSOLD',
-      });
-      showFeedback(`Lot #${currentLot.lotNumber} (${currentLot.name}) marked UNSOLD and queued.`);
+  // Authoritative database player draw handler
+  const handleDrawNextPlayer = async () => {
+    setIsDrawing(true);
+    setDrawError(null);
+    setActionError(null);
+    try {
+      const drawn = await drawNextPlayer();
+      showFeedback(
+        `Lot #${drawn.lotNumber} drawn: ${drawn.player?.name} (Base: ₹${drawn.basePrice.toLocaleString('en-IN')})`
+      );
+    } catch (err: any) {
+      console.error('Failed to draw next player:', err);
+      setDrawError(err.message || 'Failed to draw next player.');
+    } finally {
+      setIsDrawing(false);
     }
-
-    setModalAction(null);
   };
 
-  // Remaining eligible counts in active pool
+  // Authoritative database lot settlement handler (Sold / Unsold)
+  const handleConfirmAction = async () => {
+    if (!modalAction || !currentLot || !activeLot || isSettling) return;
+
+    setIsSettling(true);
+    setActionError(null);
+    try {
+      if (modalAction === 'SOLD') {
+        if (!activeLot.leadingTeamId || !activeLot.leadingTeamName) {
+          throw new Error('Cannot mark lot sold: No valid bid has been recorded for this lot.');
+        }
+
+        await markLotSold(activeLot.id, activeLot.leadingTeamId, activeLot.currentBid);
+        showFeedback(
+          `Lot #${currentLot.lotNumber} (${currentLot.name}) marked SOLD to ${activeLot.leadingTeamName} for ₹${activeLot.currentBid.toLocaleString('en-IN')}!`
+        );
+      } else {
+        await markLotUnsold(activeLot.id);
+        showFeedback(
+          `Lot #${currentLot.lotNumber} (${currentLot.name}) marked UNSOLD and queued.`
+        );
+      }
+
+      setModalAction(null);
+    } catch (err: any) {
+      console.error(`Failed to execute ${modalAction} settlement:`, err);
+      setActionError(err.message || 'An error occurred during lot settlement.');
+      setModalAction(null);
+    } finally {
+      setIsSettling(false);
+    }
+  };
+
+  const handleStageTransition = async (
+    nextStage: 'pool_a_unsold' | 'pool_b' | 'pool_b_unsold' | 'concluded'
+  ) => {
+    setIsTransitioning(true);
+    setActionError(null);
+    try {
+      await transitionStage(nextStage);
+      showFeedback(`Auction stage transitioned to ${nextStage.replace(/_/g, ' ').toUpperCase()}.`);
+    } catch (err: any) {
+      setActionError(err.message || 'Failed to transition auction stage.');
+    } finally {
+      setIsTransitioning(false);
+    }
+  };
+
+  const handleStopSession = async () => {
+    if (isStoppingSession) return;
+    setIsStoppingSession(true);
+    setActionError(null);
+    try {
+      await stopSession();
+      setShowStopSessionModal(false);
+      showFeedback(`Auction session "${activeSession?.title || 'Current'}" stopped and concluded.`);
+    } catch (err: any) {
+      setActionError(err.message || 'Failed to stop auction session.');
+      setShowStopSessionModal(false);
+    } finally {
+      setIsStoppingSession(false);
+    }
+  };
+
+  // Remaining eligible counts derived from database-hydrated players & unsold queues
   const remainingPoolA = state.players.filter(
-    (p) => p.pool === 'Pool A' && p.status === 'available'
+    (p) => !p.isCaptain && !p.isRetained && p.pool === 'Pool A' && p.status === 'available'
   ).length;
 
   const remainingPoolB = state.players.filter(
-    (p) => p.pool === 'Pool B' && p.status === 'available'
+    (p) => !p.isCaptain && !p.isRetained && p.pool === 'Pool B' && p.status === 'available'
   ).length;
 
-  const remainingUnsold = state.unsoldQueue.length;
+  const remainingPoolAUnsold = poolAUnsoldQueue.length;
+  const remainingPoolBUnsold = poolBUnsoldQueue.length;
+  const activeStage = activeSession?.active_stage || 'pool_a';
+  const isSessionPausedOrDone =
+    activeSession?.status === 'paused' || activeSession?.status === 'completed';
 
-  // Determine stage flags
-  const isPoolAComplete = state.activePool === 'Pool A' && remainingPoolA === 0 && !currentLot;
-  const allRegularComplete =
-    (isPoolAComplete || state.activePool === 'Pool B') &&
-    remainingPoolA === 0 &&
-    remainingPoolB === 0 &&
-    !currentLot;
-  const isAuctionFinished =
-    allRegularComplete &&
-    state.activePool === 'Unsold' &&
-    remainingUnsold === 0 &&
-    !currentLot;
+  // Determine stage flags from authoritative session active_stage
+  const isPoolAComplete = activeStage === 'pool_a' && remainingPoolA === 0 && !currentLot;
+  const isPoolAUnsoldComplete =
+    activeStage === 'pool_a_unsold' && remainingPoolAUnsold === 0 && !currentLot;
+  const isPoolBComplete = activeStage === 'pool_b' && remainingPoolB === 0 && !currentLot;
+  const isPoolBUnsoldComplete =
+    activeStage === 'pool_b_unsold' && remainingPoolBUnsold === 0 && !currentLot;
+  const isAuctionFinished = activeStage === 'concluded' || activeSession?.status === 'completed';
+
+  if (!activeSession || activeSession.status === 'draft') {
+    return (
+      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-24 pb-12 flex items-center justify-center">
+        <div className="bg-surface-card border border-border-subtle rounded-2xl p-10 max-w-xl w-full text-center flex flex-col items-center gap-4 shadow-xl">
+          <div className="w-16 h-16 rounded-full bg-surface-dark border border-border-subtle flex items-center justify-center text-accent-lime">
+            <span className="material-symbols-outlined text-3xl">hourglass_empty</span>
+          </div>
+          <h1 className="font-heading text-3xl sm:text-4xl font-extrabold uppercase text-text-warm tracking-tight">
+            Auction Has Not Started Yet
+          </h1>
+          <p className="font-mono text-sm text-text-muted leading-relaxed">
+            Configure participating teams, captains, base prices, and staged players in Auction Setup, then click <strong className="text-accent-lime">Start Auction</strong> to launch the live room.
+          </p>
+          <Link
+            to="/setup"
+            className="mt-2 px-6 py-3 rounded-lg bg-accent-lime hover:bg-lime-dim text-surface font-heading text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md"
+          >
+            <span className="material-symbols-outlined text-xl">settings</span>
+            <span>Go to Auction Setup</span>
+          </Link>
+        </div>
+      </main>
+    );
+  }
 
   return (
-    <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-20 pb-12 flex flex-col gap-6 animate-page-fade">
+    <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-20 pb-12 flex flex-col gap-6">
+      {/* Active Session Title Header Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border-subtle/60">
+        <div className="flex items-center gap-2.5">
+          <span className="w-2.5 h-2.5 rounded-full bg-accent-lime animate-pulse"></span>
+          <span className="font-heading text-xl font-bold uppercase tracking-wide text-text-warm">
+            {activeSession.title}
+          </span>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <span className="font-mono text-xs px-2.5 py-1 rounded bg-surface-card border border-border-subtle text-accent-lime uppercase font-bold">
+            {activeSession.status} // {activeStage.replace(/_/g, ' ')}
+          </span>
+          {!isAuctionFinished && (
+            <button
+              type="button"
+              onClick={() => setShowStopSessionModal(true)}
+              className="px-3.5 py-1.5 rounded bg-red-500/15 hover:bg-red-500/25 border border-red-500/40 text-red-300 font-mono text-xs font-bold uppercase flex items-center gap-1.5 transition-colors"
+            >
+              <span className="material-symbols-outlined text-[16px]">stop_circle</span>
+              <span>Stop Auction</span>
+            </button>
+          )}
+        </div>
+      </div>
       {/* Toast Feedback Notification */}
       {feedbackMessage && (
         <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-lg font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
@@ -124,8 +300,26 @@ export const LiveAuctionRoom: React.FC = () => {
         </div>
       )}
 
+      {/* Action Error Notification */}
+      {actionError && (
+        <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className="material-symbols-outlined text-base text-red-400">error</span>
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-red-300 hover:text-white"
+            aria-label="Dismiss error"
+          >
+            <span className="material-symbols-outlined text-base">close</span>
+          </button>
+        </div>
+      )}
+
       {/* POOL PROGRESSION / TRANSITION BANNERS */}
-      {isPoolAComplete && remainingPoolB > 0 && (
+      {isPoolAComplete && !isAuctionFinished && (
         <div className="bg-surface-card border-2 border-accent-lime/60 rounded-xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg bg-gradient-to-r from-surface-card to-[#1d261e]">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-accent-lime/15 border border-accent-lime flex items-center justify-center text-accent-lime shrink-0">
@@ -137,26 +331,69 @@ export const LiveAuctionRoom: React.FC = () => {
                   Pool A Completed
                 </span>
                 <span className="px-2 py-0.5 rounded bg-accent-lime/20 text-accent-lime font-mono text-xs font-bold uppercase">
-                  All 36 Auctioned
+                  {remainingPoolAUnsold > 0 ? `${remainingPoolAUnsold} Unsold Queued` : 'All Processed'}
                 </span>
               </div>
               <p className="font-mono text-xs text-text-muted mt-0.5">
-                All Tier-1 Pool A candidates have concluded. Advance to Pool B when ready.
+                {remainingPoolAUnsold > 0
+                  ? 'All Tier-1 Pool A candidates have been drawn. Start the Pool A Unsold clearance round before advancing to Pool B.'
+                  : 'All Tier-1 Pool A candidates have concluded with no unsold players. Advance to Pool B when ready.'}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={() => dispatch({ type: 'PROCEED_TO_POOL_B' })}
-            className="px-6 py-3 rounded-lg bg-accent-lime hover:bg-lime-dim text-surface font-heading text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md shrink-0"
+            disabled={isTransitioning}
+            onClick={() => handleStageTransition(remainingPoolAUnsold > 0 ? 'pool_a_unsold' : 'pool_b')}
+            className="px-6 py-3 rounded-lg bg-accent-lime hover:bg-lime-dim disabled:opacity-50 text-surface font-heading text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md shrink-0"
           >
-            <span>Proceed to Pool B</span>
+            <span>
+              {isTransitioning
+                ? 'Transitioning...'
+                : remainingPoolAUnsold > 0
+                ? 'Start Pool A Unsold'
+                : 'Proceed to Pool B'}
+            </span>
+            <span className="material-symbols-outlined text-xl">
+              {remainingPoolAUnsold > 0 ? 'gavel' : 'arrow_forward'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {isPoolAUnsoldComplete && !isAuctionFinished && (
+        <div className="bg-surface-card border-2 border-accent-lime/60 rounded-xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg bg-gradient-to-r from-surface-card to-[#1d261e]">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-accent-lime/15 border border-accent-lime flex items-center justify-center text-accent-lime shrink-0">
+              <span className="material-symbols-outlined text-2xl">verified</span>
+            </div>
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="font-heading text-2xl font-bold uppercase text-white tracking-wide">
+                  Pool A Unsold Completed
+                </span>
+                <span className="px-2 py-0.5 rounded bg-accent-lime/20 text-accent-lime font-mono text-xs font-bold uppercase">
+                  Clearance Done
+                </span>
+              </div>
+              <p className="font-mono text-xs text-text-muted mt-0.5">
+                All Pool A unsold candidates have been processed. Advance to Pool B when ready.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isTransitioning}
+            onClick={() => handleStageTransition('pool_b')}
+            className="px-6 py-3 rounded-lg bg-accent-lime hover:bg-lime-dim disabled:opacity-50 text-surface font-heading text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md shrink-0"
+          >
+            <span>{isTransitioning ? 'Transitioning...' : 'Proceed to Pool B'}</span>
             <span className="material-symbols-outlined text-xl">arrow_forward</span>
           </button>
         </div>
       )}
 
-      {allRegularComplete && state.activePool !== 'Unsold' && remainingUnsold > 0 && (
+      {isPoolBComplete && !isAuctionFinished && (
         <div className="bg-surface-card border-2 border-amber-accent/60 rounded-xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg bg-gradient-to-r from-surface-card to-[#292218]">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-amber-accent/15 border border-amber-accent flex items-center justify-center text-amber-accent shrink-0">
@@ -165,24 +402,64 @@ export const LiveAuctionRoom: React.FC = () => {
             <div>
               <div className="flex items-center gap-2">
                 <span className="font-heading text-2xl font-bold uppercase text-white tracking-wide">
-                  Regular Pools Concluded
+                  Pool B Completed
                 </span>
                 <span className="px-2 py-0.5 rounded bg-amber-accent/20 text-amber-accent font-mono text-xs font-bold uppercase">
-                  {remainingUnsold} Unsold Queued
+                  {remainingPoolBUnsold > 0 ? `${remainingPoolBUnsold} Unsold Queued` : 'All Processed'}
                 </span>
               </div>
               <p className="font-mono text-xs text-text-muted mt-0.5">
-                Pool A and Pool B regular lots are finished. Launch final unsold clearance auction when ready.
+                {remainingPoolBUnsold > 0
+                  ? 'All regular Pool B lots are finished. Start the Pool B Unsold clearance round when ready.'
+                  : 'All regular Pool B lots are finished with no unsold players. Conclude the auction session when ready.'}
               </p>
             </div>
           </div>
           <button
             type="button"
-            onClick={() => dispatch({ type: 'START_UNSOLD_AUCTION' })}
-            className="px-6 py-3 rounded-lg bg-amber-accent hover:opacity-90 text-surface font-heading text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md shrink-0"
+            disabled={isTransitioning}
+            onClick={() =>
+              handleStageTransition(remainingPoolBUnsold > 0 ? 'pool_b_unsold' : 'concluded')
+            }
+            className="px-6 py-3 rounded-lg bg-amber-accent hover:opacity-90 disabled:opacity-50 text-surface font-heading text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md shrink-0"
           >
-            <span className="material-symbols-outlined text-xl">gavel</span>
-            <span>Start Unsold Auction</span>
+            <span className="material-symbols-outlined text-xl">
+              {remainingPoolBUnsold > 0 ? 'gavel' : 'check_circle'}
+            </span>
+            <span>
+              {isTransitioning
+                ? 'Transitioning...'
+                : remainingPoolBUnsold > 0
+                ? 'Start Pool B Unsold'
+                : 'Conclude Auction'}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {isPoolBUnsoldComplete && !isAuctionFinished && (
+        <div className="bg-surface-card border-2 border-green-accent/60 rounded-xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-lg bg-green-accent/15 border border-green-accent flex items-center justify-center text-green-accent shrink-0">
+              <span className="material-symbols-outlined text-2xl">flag</span>
+            </div>
+            <div>
+              <span className="font-heading text-2xl font-bold uppercase text-white tracking-wide">
+                All Lots Processed
+              </span>
+              <p className="font-mono text-xs text-text-muted mt-0.5">
+                Pool B unsold clearance is complete. Conclude the auction session when ready.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isTransitioning}
+            onClick={() => handleStageTransition('concluded')}
+            className="px-6 py-3 rounded-lg bg-green-accent hover:opacity-90 disabled:opacity-50 text-surface font-heading text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md shrink-0"
+          >
+            <span>{isTransitioning ? 'Concluding...' : 'Conclude Auction'}</span>
+            <span className="material-symbols-outlined text-xl">check_circle</span>
           </button>
         </div>
       )}
@@ -230,49 +507,77 @@ export const LiveAuctionRoom: React.FC = () => {
                 </div>
               </div>
 
-              <div className="mt-5 flex flex-col sm:flex-row items-center sm:items-start gap-6">
-                <div className="w-36 h-44 rounded-lg bg-surface-dark border border-border-subtle overflow-hidden shrink-0 shadow relative">
-                  {currentLot.photoUrl ? (
+              <div className="mt-5 flex flex-col sm:flex-row items-center sm:items-stretch gap-6">
+                {/* PROMINENT PLAYER IMAGE: Significantly enlarged for clear face, jersey, and visual details */}
+                <div className="w-full sm:w-64 md:w-72 h-80 sm:h-96 rounded-xl bg-surface-dark border-2 border-lime-accent/40 overflow-hidden shrink-0 shadow-2xl relative flex items-center justify-center">
+                  {currentLot.photoUrl && !imgFailed ? (
                     <img
                       alt={currentLot.name}
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-cover object-top"
                       src={currentLot.photoUrl}
+                      onError={() => setImgFailed(true)}
                     />
                   ) : (
-                    <div className="w-full h-full flex items-center justify-center bg-[#181E24] text-lime-accent font-heading text-4xl font-bold">
-                      {currentLot.name.slice(0, 2).toUpperCase()}
+                    <div className="w-full h-full flex flex-col items-center justify-center bg-[#141A20] text-lime-accent">
+                      <span className="material-symbols-outlined text-6xl opacity-30 mb-2">person</span>
+                      <span className="font-heading text-5xl font-extrabold tracking-tight">
+                        {currentLot.name.slice(0, 2).toUpperCase()}
+                      </span>
                     </div>
                   )}
-                  <span className="absolute top-2 left-2 bg-surface-dark/90 border border-border-subtle font-mono text-[10px] uppercase font-bold text-lime-accent px-1.5 py-0.5 rounded">
-                    DEMO LOT
+                  <span className="absolute top-2.5 left-2.5 bg-surface-dark/90 backdrop-blur border border-border-subtle font-mono text-[10px] uppercase font-bold text-lime-accent px-2 py-0.5 rounded shadow">
+                    ACTIVE BLOCK
                   </span>
                 </div>
-                <div className="flex flex-col justify-center text-center sm:text-left flex-1">
-                  <div className="flex items-center gap-2 justify-center sm:justify-start flex-wrap">
-                    <span className="font-mono text-xs uppercase tracking-wider text-lime-accent font-semibold">
-                      {state.activePool === 'Unsold'
-                        ? 'Final Unsold Clearance'
-                        : `Demonstration Lot • ${currentLot.pool}`}
-                    </span>
+
+                {/* PLAYER INFORMATION: Reorganized to balance with the large image */}
+                <div className="flex flex-col justify-between text-center sm:text-left flex-1 py-1">
+                  <div>
+                    <div className="flex items-center gap-2 justify-center sm:justify-start flex-wrap">
+                      <span className="font-mono text-xs uppercase tracking-wider text-lime-accent font-semibold">
+                        {state.activePool === 'Unsold'
+                          ? 'Final Unsold Clearance'
+                          : `Candidate Athlete • ${currentLot.pool}`}
+                      </span>
+                      {currentLot.dept && (
+                        <span className="font-mono text-xs text-text-muted px-2 py-0.5 rounded bg-surface-dark border border-border-subtle">
+                          {currentLot.dept}
+                        </span>
+                      )}
+                    </div>
+                    <h1 className="font-heading text-3xl sm:text-4xl lg:text-5xl font-extrabold uppercase tracking-tight text-text-warm mt-2 leading-tight">
+                      {currentLot.name}
+                    </h1>
+
+                    <div className="mt-4 flex flex-wrap gap-2.5 items-center justify-center sm:justify-start">
+                      <span className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 ${getPositionBadgeClass(currentLot.role)}`}>
+                        <span className="material-symbols-outlined text-sm">sports_soccer</span>
+                        <span>{normalizePosition(currentLot.role)}</span>
+                        {currentLot.roleDetail && (
+                          <span className="opacity-80">({currentLot.roleDetail})</span>
+                        )}
+                      </span>
+
+                      <span className="bg-surface-dark px-3 py-1.5 rounded-lg border border-border-subtle text-text-warm font-mono text-xs flex items-center gap-1.5">
+                        <span className="text-text-muted">Pool:</span>
+                        <strong className="text-white">{currentLot.pool}</strong>
+                      </span>
+                    </div>
                   </div>
-                  <h1 className="font-heading text-4xl sm:text-5xl font-extrabold uppercase tracking-tight text-text-warm mt-1">
-                    {currentLot.name}
-                  </h1>
 
-                  <div className="mt-3 flex flex-wrap gap-2 items-center justify-center sm:justify-start font-mono text-xs">
-                    <span className="bg-surface-dark px-3 py-1 rounded border border-border-subtle text-text-warm">
-                      Position:{' '}
-                      <strong className="text-lime-accent">
-                        {currentLot.roleDetail || currentLot.role}
-                      </strong>
-                    </span>
-
-                    <span className="bg-surface-dark px-3 py-1 rounded border border-border-subtle text-text-warm">
-                      Base Price:{' '}
-                      <strong className="text-lime-accent">
+                  <div className="mt-5 pt-4 border-t border-border-subtle grid grid-cols-2 gap-3 text-left">
+                    <div className="bg-surface-dark p-3 rounded-lg border border-border-subtle">
+                      <span className="font-mono text-[11px] text-text-muted uppercase block">Opening Base Price</span>
+                      <span className="font-heading text-2xl font-bold text-lime-accent">
                         ₹{currentLot.basePrice.toLocaleString('en-IN')}
-                      </strong>
-                    </span>
+                      </span>
+                    </div>
+                    <div className="bg-surface-dark p-3 rounded-lg border border-border-subtle">
+                      <span className="font-mono text-[11px] text-text-muted uppercase block">Active Bids Logged</span>
+                      <span className="font-heading text-2xl font-bold text-text-warm">
+                        {state.currentLotBids.length}
+                      </span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -283,15 +588,28 @@ export const LiveAuctionRoom: React.FC = () => {
               <div className="absolute top-3 left-4 flex items-center gap-2">
                 <span className="w-2.5 h-2.5 rounded-full bg-accent-lime animate-pulse"></span>
                 <span className="font-mono text-xs uppercase text-text-muted font-bold tracking-wider">
-                  ACTIVE STAGE: {state.activePool === 'Unsold' ? 'FINAL UNSOLD ROUND' : state.activePool.toUpperCase()}
+                  ACTIVE STAGE:{' '}
+                  {activeStage === 'pool_a_unsold'
+                    ? 'POOL A UNSOLD ROUND'
+                    : activeStage === 'pool_b_unsold'
+                    ? 'POOL B UNSOLD ROUND'
+                    : activeStage === 'pool_b'
+                    ? 'POOL B'
+                    : activeStage === 'concluded'
+                    ? 'CONCLUDED'
+                    : 'POOL A'}
                 </span>
               </div>
               <div className="absolute top-3 right-4 font-mono text-xs text-text-muted">
-                {state.activePool === 'Unsold'
-                  ? `${remainingUnsold} awaiting clearance`
-                  : state.activePool === 'Pool A'
+                {activeStage === 'pool_a_unsold'
+                  ? `${remainingPoolAUnsold} awaiting clearance`
+                  : activeStage === 'pool_b_unsold'
+                  ? `${remainingPoolBUnsold} awaiting clearance`
+                  : activeStage === 'pool_a'
                   ? `${remainingPoolA} eligible in pool`
-                  : `${remainingPoolB} eligible in pool`}
+                  : activeStage === 'pool_b'
+                  ? `${remainingPoolB} eligible in pool`
+                  : '0 remaining'}
               </div>
 
               <div className="w-16 h-16 rounded-full bg-surface-dark border border-border-subtle flex items-center justify-center text-accent-lime mb-4 shadow-inner">
@@ -302,24 +620,48 @@ export const LiveAuctionRoom: React.FC = () => {
                 No Player on the Auction Block
               </h2>
               <p className="font-mono text-sm text-text-muted max-w-md mt-2 mb-6">
-                {state.activePool === 'Unsold'
-                  ? 'The final clearance round is active. Draw the next unsold candidate in chronological order.'
+                {activeStage === 'pool_a_unsold'
+                  ? 'Pool A unsold clearance round is active. Draw the next unsold Pool A candidate in chronological order.'
+                  : activeStage === 'pool_b_unsold'
+                  ? 'Pool B unsold clearance round is active. Draw the next unsold Pool B candidate in chronological order.'
                   : `Previous lot settled. Draw a random player from ${state.activePool} to commence bidding.`}
               </p>
+
+              {/* Error feedback banner */}
+              {drawError && (
+                <div className="mb-4 px-4 py-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 font-mono text-xs flex items-center gap-2.5 max-w-md text-left">
+                  <span className="material-symbols-outlined text-base text-red-400 shrink-0">error</span>
+                  <span>{drawError}</span>
+                </div>
+              )}
 
               {/* DRAW NEXT PLAYER BUTTON */}
               <button
                 type="button"
-                onClick={() => dispatch({ type: 'DRAW_NEXT_PLAYER' })}
+                onClick={handleDrawNextPlayer}
                 disabled={
-                  (state.activePool === 'Pool A' && remainingPoolA === 0) ||
-                  (state.activePool === 'Pool B' && remainingPoolB === 0) ||
-                  (state.activePool === 'Unsold' && remainingUnsold === 0)
+                  isDrawing ||
+                  Boolean(currentLot) ||
+                  isSessionPausedOrDone ||
+                  (activeStage === 'pool_a' && remainingPoolA === 0) ||
+                  (activeStage === 'pool_a_unsold' && remainingPoolAUnsold === 0) ||
+                  (activeStage === 'pool_b' && remainingPoolB === 0) ||
+                  (activeStage === 'pool_b_unsold' && remainingPoolBUnsold === 0) ||
+                  activeStage === 'concluded'
                 }
                 className="px-8 py-4 bg-accent-lime hover:bg-lime-dim disabled:opacity-40 disabled:cursor-not-allowed text-surface font-heading text-2xl font-black uppercase tracking-wider rounded-xl transition-all shadow-[0_0_20px_rgba(199,243,107,0.3)] flex items-center gap-3 transform active:scale-95"
               >
-                <span className="material-symbols-outlined text-2xl">casino</span>
-                <span>Draw Next Player</span>
+                {isDrawing ? (
+                  <>
+                    <span className="material-symbols-outlined text-2xl animate-spin">progress_activity</span>
+                    <span>Drawing Next Athlete...</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="material-symbols-outlined text-2xl">casino</span>
+                    <span>Draw Next Player</span>
+                  </>
+                )}
               </button>
             </div>
           )}
@@ -462,8 +804,9 @@ export const LiveAuctionRoom: React.FC = () => {
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
-                  disabled={!currentLot}
+                  disabled={!currentLot || !activeLot?.leadingTeamId}
                   onClick={() => setModalAction('SOLD')}
+                  title={!activeLot?.leadingTeamId ? 'Record at least one valid bid before marking sold' : 'Mark lot sold'}
                   className="py-3 px-4 bg-green-accent/15 hover:bg-green-accent/25 disabled:opacity-40 disabled:cursor-not-allowed border border-green-accent/40 text-green-accent font-heading text-xl font-bold uppercase rounded-lg transition-colors flex items-center justify-center gap-2"
                 >
                   <span className="material-symbols-outlined text-xl">gavel</span>
@@ -487,6 +830,121 @@ export const LiveAuctionRoom: React.FC = () => {
             </div>
           </div>
         </div>
+      </div>
+
+      {/* PHASE 3: RECENTLY AUCTIONED PLAYERS SECTION (LATEST 5 FINALIZED BOUTS) */}
+      <div className="bg-surface-card border border-border-subtle rounded-xl p-5 shadow-sm">
+        <div className="flex items-center justify-between pb-3 border-b border-border-subtle mb-4">
+          <div className="flex items-center gap-2.5">
+            <span className="material-symbols-outlined text-lime-accent text-xl">history</span>
+            <h3 className="font-heading text-xl font-bold uppercase tracking-wider text-text-warm">
+              Recently Auctioned Players
+            </h3>
+            <span className="font-mono text-xs px-2 py-0.5 rounded bg-surface-dark border border-border-subtle text-text-muted">
+              {recentlyAuctioned.length} of 5 Finalized
+            </span>
+          </div>
+          <span className="font-mono text-xs text-text-muted hidden sm:inline">
+            Chronological Auction Records (Newest First)
+          </span>
+        </div>
+
+        {recentlyAuctioned.length > 0 ? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            {recentlyAuctioned.map((item) => {
+              const isSold = item.outcome === 'sold';
+              const normRole = normalizePosition(item.role);
+              return (
+                <div
+                  key={item.id}
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setInspectedHistoryItem(item)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setInspectedHistoryItem(item);
+                    }
+                  }}
+                  className={`bg-surface-dark rounded-lg p-3.5 border transition-all duration-150 flex flex-col justify-between hover-card-elevate cursor-pointer focus:outline-none focus:ring-2 focus:ring-lime-accent/60 ${
+                    isSold
+                      ? 'border-border-subtle hover:border-lime-accent/50'
+                      : 'border-amber-accent/30 bg-amber-accent/5 hover:border-amber-accent/60'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="font-mono text-xs text-text-muted font-bold">
+                        LOT #{String(item.lotNumber).padStart(2, '0')}
+                      </span>
+                      {isSold ? (
+                        <span className="font-mono text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-green-accent/15 text-green-accent border border-green-accent/30">
+                          SOLD
+                        </span>
+                      ) : (
+                        <span className="font-mono text-[10px] font-bold uppercase px-2 py-0.5 rounded bg-amber-accent/15 text-amber-accent border border-amber-accent/30">
+                          UNSOLD
+                        </span>
+                      )}
+                    </div>
+
+                    <h4 className="font-heading text-lg font-bold uppercase text-text-warm leading-snug truncate">
+                      {item.playerName}
+                    </h4>
+
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <span
+                        className={`font-mono text-[11px] px-2 py-0.5 rounded font-semibold ${getPositionBadgeClass(
+                          normRole
+                        )}`}
+                      >
+                        {normRole}
+                      </span>
+                      <span className="font-mono text-[11px] text-text-muted">
+                        {item.pool}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 pt-2.5 border-t border-border-subtle/80 flex flex-col gap-1">
+                    {isSold ? (
+                      <>
+                        <div className="flex items-center justify-between text-xs font-mono">
+                          <span className="text-text-muted">Team:</span>
+                          <span className="font-heading text-sm font-bold uppercase text-text-warm truncate max-w-[120px]">
+                            {item.winningTeam}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-xs font-mono">
+                          <span className="text-text-muted">Final Price:</span>
+                          <span className="font-mono text-sm font-bold text-lime-accent">
+                            ₹{item.finalPrice?.toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex items-center justify-between text-xs font-mono py-1">
+                        <span className="text-amber-accent font-semibold flex items-center gap-1">
+                          <span className="w-1.5 h-1.5 rounded-full bg-amber-accent"></span>
+                          Queued for Clearance
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="py-8 px-4 text-center border border-dashed border-border-subtle rounded-lg bg-surface-dark/50">
+            <span className="material-symbols-outlined text-3xl text-text-muted/60 mb-1">
+              sports_soccer
+            </span>
+            <p className="font-mono text-sm text-text-muted">
+              No finalized auction records yet. Concluded lots will appear here automatically.
+            </p>
+          </div>
+        )}
       </div>
 
       {/* 5. TEAM BUDGET STRIP */}
@@ -554,17 +1012,15 @@ export const LiveAuctionRoom: React.FC = () => {
       </div>
 
       {/* Confirmation Modal */}
-      {modalAction && currentLot && (
-        <div
-          className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4 backdrop-blur-sm animate-modal-backdrop"
-          onClick={() => setModalAction(null)}
-          role="dialog"
-          aria-modal="true"
-        >
-          <div
-            className="bg-surface-card border border-border-subtle rounded-xl max-w-md w-full p-6 shadow-2xl flex flex-col gap-4 animate-modal-pop"
-            onClick={(e) => e.stopPropagation()}
-          >
+      <Modal
+        isOpen={Boolean(modalAction && currentLot)}
+        onClose={() => setModalAction(null)}
+        maxWidthClass="max-w-md"
+        ariaLabel="Confirm Lot Settlement"
+        disableClose={isSettling}
+      >
+        {currentLot && (
+          <div className="p-6 flex flex-col gap-4">
             <div className="flex items-center gap-3">
               <span
                 className={`material-symbols-outlined text-3xl ${
@@ -580,33 +1036,110 @@ export const LiveAuctionRoom: React.FC = () => {
             <p className="font-mono text-sm text-text-muted leading-relaxed">
               {modalAction === 'SOLD'
                 ? `Mark Lot #${currentLot.lotNumber} (${currentLot.name}) as SOLD to ${
-                    state.leadingTeam || state.selectedBiddingTeam
-                  } for ₹${state.currentBid.toLocaleString('en-IN')}?`
+                    activeLot?.leadingTeamName
+                  } for ₹${(activeLot?.currentBid ?? 0).toLocaleString('en-IN')}?`
                 : `Mark Lot #${currentLot.lotNumber} (${currentLot.name}) as UNSOLD? The player will enter the unsold queue.`}
             </p>
             <div className="flex items-center justify-end gap-3 mt-2">
               <button
                 type="button"
+                disabled={isSettling}
                 onClick={() => setModalAction(null)}
-                className="px-4 py-2 rounded bg-surface-dark border border-border-subtle font-mono text-sm text-text-warm hover:bg-[#20272e] transition-colors"
+                className="px-4 py-2 rounded bg-surface-dark border border-border-subtle font-mono text-sm text-text-warm hover:bg-[#20272e] transition-colors disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={isSettling}
                 onClick={handleConfirmAction}
-                className={`px-5 py-2 rounded font-heading text-lg font-bold uppercase tracking-wide text-surface transition-all duration-150 active:scale-95 shadow-md ${
+                className={`px-5 py-2 rounded font-heading text-lg font-bold uppercase tracking-wide text-surface transition-all duration-150 active:scale-95 shadow-md disabled:opacity-50 flex items-center gap-2 ${
                   modalAction === 'SOLD'
                     ? 'bg-green-accent hover:opacity-90 shadow-[0_0_12px_rgba(16,185,129,0.25)]'
                     : 'bg-amber-accent hover:opacity-90 shadow-[0_0_12px_rgba(245,158,11,0.25)]'
                 }`}
               >
-                {modalAction === 'SOLD' ? 'Mark Sold' : 'Mark Unsold'}
+                {isSettling && (
+                  <span className="material-symbols-outlined text-lg animate-spin">
+                    progress_activity
+                  </span>
+                )}
+                <span>
+                  {isSettling
+                    ? 'Settling...'
+                    : modalAction === 'SOLD'
+                    ? 'Mark Sold'
+                    : 'Mark Unsold'}
+                </span>
               </button>
             </div>
           </div>
+        )}
+      </Modal>
+
+      {/* Stop Auction Confirmation Modal */}
+      <Modal
+        isOpen={showStopSessionModal}
+        onClose={() => setShowStopSessionModal(false)}
+        maxWidthClass="max-w-md"
+        ariaLabel="Stop Current Auction Session"
+        disableClose={isStoppingSession}
+      >
+        <div className="p-6 flex flex-col gap-4">
+          <div className="flex items-center gap-3">
+            <span className="material-symbols-outlined text-3xl text-red-400">stop_circle</span>
+            <h3 className="font-heading text-2xl font-bold uppercase text-text-warm">
+              Stop Current Auction?
+            </h3>
+          </div>
+          <p className="font-mono text-sm text-text-muted leading-relaxed">
+            This will immediately stop and conclude <strong className="text-white">{activeSession.title}</strong>. Any unsettled active lot on the block will be cancelled, while all completed sales, unsold records, squads, and purse ledgers will be preserved.
+          </p>
+          <div className="flex items-center justify-end gap-3 mt-2">
+            <button
+              type="button"
+              disabled={isStoppingSession}
+              onClick={() => setShowStopSessionModal(false)}
+              className="px-4 py-2 rounded bg-surface-dark border border-border-subtle font-mono text-sm text-text-warm hover:bg-[#20272e] transition-colors disabled:opacity-50"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={isStoppingSession}
+              onClick={handleStopSession}
+              className="px-5 py-2 rounded bg-red-600 hover:bg-red-500 font-heading text-lg font-bold uppercase tracking-wide text-white transition-all duration-150 active:scale-95 shadow-md disabled:opacity-50 flex items-center gap-2"
+            >
+              {isStoppingSession && (
+                <span className="material-symbols-outlined text-lg animate-spin">progress_activity</span>
+              )}
+              <span>{isStoppingSession ? 'Stopping...' : 'Stop Auction'}</span>
+            </button>
+          </div>
         </div>
-      )}
+      </Modal>
+
+      {/* Player Dossier Modal for Recently Auctioned Cards */}
+      <PlayerDossierModal
+        player={
+          inspectedHistoryItem
+            ? {
+                id: inspectedHistoryItem.playerId || inspectedHistoryItem.id,
+                lotNumber: inspectedHistoryItem.lotNumber,
+                name: inspectedHistoryItem.playerName,
+                role: inspectedHistoryItem.role,
+                pool: inspectedHistoryItem.pool,
+                photoUrl: inspectedHistoryItem.photoUrl,
+                basePrice: inspectedHistoryItem.basePrice || 0,
+                soldPrice: inspectedHistoryItem.finalPrice,
+                winningTeam: inspectedHistoryItem.winningTeam,
+                outcome: inspectedHistoryItem.outcome,
+                bidHistory: inspectedHistoryItem.bids,
+              }
+            : null
+        }
+        onClose={() => setInspectedHistoryItem(null)}
+      />
     </main>
   );
 };
