@@ -1,4 +1,5 @@
 import { supabase, isSupabaseConfigured } from './supabaseClient';
+import { sanitizeUserFacingError } from '../utils/errorMessages';
 
 export const PLAYER_PHOTO_BUCKET = 'player-photos';
 export const MAX_PLAYER_PHOTO_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -58,8 +59,10 @@ export async function uploadPlayerPhoto(playerId: string, file: File): Promise<s
 
   if (uploadError) {
     throw new Error(
-      uploadError.message ||
-        'Failed to upload player photograph to Storage. Verify admin permissions and bucket configuration.'
+      sanitizeUserFacingError(
+        uploadError.message,
+        'Failed to upload player photograph. Verify administrator permissions and image format.'
+      )
     );
   }
 

@@ -1,7 +1,13 @@
 export type PlayerRole = 'Forward' | 'Midfielder' | 'Defender' | 'Goalkeeper';
 export type PlayerPool = 'Pool A' | 'Pool B';
 export type SessionStatus = 'draft' | 'setup' | 'live' | 'paused' | 'completed';
-export type SessionStage = 'pool_a' | 'pool_b' | 'unsold_final' | 'concluded';
+export type SessionStage =
+  | 'pool_a'
+  | 'pool_a_unsold'
+  | 'pool_b'
+  | 'pool_b_unsold'
+  | 'unsold_final'
+  | 'concluded';
 export type LotOutcome = 'pending' | 'active' | 'sold' | 'unsold' | 'cancelled';
 export type SquadAcquisitionType = 'captain' | 'retained' | 'auction';
 export type PurseTransactionType =

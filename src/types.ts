@@ -31,6 +31,7 @@ export interface Player {
   soldTime?: string;
   isCaptain?: boolean;
   isRetained?: boolean;
+  hasProtectedHistory?: boolean;
   bidHistory?: BidHistoryEntry[];
 }
 
@@ -52,10 +53,15 @@ export interface AuctionHistoryItem {
   playerId?: string;
   playerName: string;
   role: string;
+  roleDetail?: string;
   pool: string;
   outcome: 'sold' | 'unsold';
+  basePrice?: number;
   winningTeam?: string;
   finalPrice?: number;
+  photoUrl?: string;
+  photoPath?: string | null;
+  bids?: BidHistoryEntry[];
   time: string;
   settledAt?: string;
   finalizedAt?: number;
@@ -89,7 +95,12 @@ export interface ActiveLotDetails {
   bids: BidHistoryEntry[];
 }
 
-export type ActiveAuctionPool = 'Pool A' | 'Pool B' | 'Unsold';
+export type ActiveAuctionPool =
+  | 'Pool A'
+  | 'Pool A Unsold'
+  | 'Pool B'
+  | 'Pool B Unsold'
+  | 'Unsold';
 
 export interface AuctionState {
   teams: Team[];

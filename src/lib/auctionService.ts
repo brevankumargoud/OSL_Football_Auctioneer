@@ -226,9 +226,12 @@ export const auctionService = {
   /**
    * Retrieves settled auction history and the authoritative FIFO unsold queue.
    */
-  async getLotHistory(
-    sessionId: string
-  ): Promise<{ history: AuctionHistoryItem[]; unsoldQueue: string[] }> {
+  async getLotHistory(sessionId: string): Promise<{
+    history: AuctionHistoryItem[];
+    unsoldQueue: string[];
+    poolAUnsoldQueue: string[];
+    poolBUnsoldQueue: string[];
+  }> {
     if (!sessionId) throw new Error('sessionId is required to query lot history.');
     const res = await fetch(`/api/lots/history?sessionId=${encodeURIComponent(sessionId)}`, {
       method: 'GET',
@@ -239,9 +242,16 @@ export const auctionService = {
       throw new Error(errBody.error || `Failed to fetch lot history: HTTP ${res.status}`);
     }
     const data = await res.json();
+    const rawHistory = (data.history || []) as AuctionHistoryItem[];
+    const history = rawHistory.map((item) => ({
+      ...item,
+      photoUrl: resolvePlayerPhotoUrl(item.photoPath, item.photoUrl) || undefined,
+    }));
     return {
-      history: (data.history || []) as AuctionHistoryItem[],
+      history,
       unsoldQueue: (data.unsoldQueue || []) as string[],
+      poolAUnsoldQueue: (data.poolAUnsoldQueue || []) as string[],
+      poolBUnsoldQueue: (data.poolBUnsoldQueue || []) as string[],
     };
   },
 
@@ -259,6 +269,35 @@ export const auctionService = {
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
       throw new Error(errBody.error || `Failed to fetch players: HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const rawPlayers = (data.players || []) as Player[];
+    return rawPlayers.map((p) => ({
+      ...p,
+      photoUrl: resolvePlayerPhotoUrl(p.photoPath, p.photoUrl) || undefined,
+    }));
+  },
+
+  /**
+   * Retrieves reusable Auction Setup staging players from public.staging_players.
+   */
+  async getStagingPlayers(sessionId?: string): Promise<Player[]> {
+    const params = new URLSearchParams({ scope: 'staging' });
+    if (sessionId) params.set('sessionId', sessionId);
+
+    const authSession = await authService.getSession();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (authSession?.access_token) {
+      headers.Authorization = `Bearer ${authSession.access_token}`;
+    }
+
+    const res = await fetch(`/api/players?${params.toString()}`, {
+      method: 'GET',
+      headers,
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to fetch staged players: HTTP ${res.status}`);
     }
     const data = await res.json();
     const rawPlayers = (data.players || []) as Player[];
@@ -509,5 +548,161 @@ export const auctionService = {
       );
     }
     return (await res.json()) as { initialPursePerTeam: number };
+  },
+
+  async addRetainedPlayer(
+    teamId: string,
+    payload: {
+      sessionId: string;
+      name: string;
+      role: PlayerRole;
+      photoPath?: string | null;
+      playerId?: string | null;
+    }
+  ): Promise<any> {
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch(`/api/teams/${encodeURIComponent(teamId)}/retained`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to add retained player: HTTP ${res.status}`);
+    }
+    return await res.json();
+  },
+
+  async removeRetainedPlayer(
+    teamId: string,
+    playerId: string,
+    sessionId: string
+  ): Promise<any> {
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch(
+      `/api/teams/${encodeURIComponent(teamId)}/retained/${encodeURIComponent(
+        playerId
+      )}?sessionId=${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        errBody.error || `Failed to remove retained player: HTTP ${res.status}`
+      );
+    }
+    return await res.json();
+  },
+
+  async stopSession(sessionId: string): Promise<DbAuctionSession | null> {
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/stop`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to stop auction session: HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    return (data.session as DbAuctionSession) || null;
+  },
+
+  async createAndStartNewSession(payload?: {
+    title?: string;
+    seasonLabel?: string;
+  }): Promise<DbAuctionSession | null> {
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch('/api/sessions/new', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload || {}),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        errBody.error || `Failed to create and start new auction session: HTTP ${res.status}`
+      );
+    }
+    const data = await res.json();
+    return (data.session as DbAuctionSession) || null;
+  },
+
+  async emergencyRemoveStagedPlayers(): Promise<{
+    deletedCount: number;
+    preservedProtectedCount: number;
+    deletedPhotoPaths: string[];
+  }> {
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch('/api/players/emergency-reset', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        errBody.error || `Failed to remove staged players: HTTP ${res.status}`
+      );
+    }
+    return await res.json();
+  },
+
+  async resetEntireAuctionData(): Promise<{
+    freshSessionId: string;
+    teamsResetCount: number;
+    deletedPhotoCount: number;
+    storageCleanupComplete: boolean;
+  }> {
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch('/api/sessions/reset-all', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok || body.storageCleanupComplete === false) {
+      throw new Error(
+        body.error || `Failed to reset entire auction data: HTTP ${res.status}`
+      );
+    }
+    return body;
   },
 };
