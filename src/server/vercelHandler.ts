@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { handleApiRequest } from '../src/server/router.ts';
+import { handleApiRequest } from './router.ts';
 
 /**
  * Disable Vercel's default body parser so src/server/router.ts can read and
@@ -14,7 +14,8 @@ export const config = {
 
 /**
  * Vercel Node.js Serverless Function catch-all entrypoint for /api/*.
- * Delegates all API requests directly to the existing framework-agnostic router.
+ * Bundled into api/[...path].mjs during `npm run build` so all TypeScript
+ * backend modules are self-contained with zero unresolved .ts imports.
  */
 export default async function handler(
   req: IncomingMessage,

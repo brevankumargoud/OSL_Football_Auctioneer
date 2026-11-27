@@ -1,0 +1,2342 @@
+// src/utils/errorMessages.ts
+function sanitizeUserFacingError(rawError, fallback = "An unexpected operation error occurred. Please try again.") {
+  const message = typeof rawError === "string" ? rawError.trim() : rawError instanceof Error ? rawError.message.trim() : typeof rawError?.error === "string" ? String(rawError.error).trim() : typeof rawError?.message === "string" ? String(rawError.message).trim() : "";
+  if (!message) {
+    return fallback;
+  }
+  const lower = message.toLowerCase();
+  if (lower.includes("uq_players_session_name_ci")) {
+    return "A player or captain with this name already exists in this auction session. Please enter a unique name for every player, captain, and retained player.";
+  }
+  if (lower.includes("uq_staging_players_name_ci")) {
+    return "A player with this name already exists in the staged list. Please enter a unique name.";
+  }
+  if (lower.includes("uq_teams_name")) {
+    return "This team name is already used by another franchise. Please enter a unique team name.";
+  }
+  if (lower.includes("uq_teams_short_code")) {
+    return "This team short code is already used by another franchise. Please choose a different team name.";
+  }
+  if (lower.includes("duplicate key value violates unique constraint")) {
+    return "This entry duplicates an existing record. Please enter a unique name.";
+  }
+  if (lower.includes("requires a where clause")) {
+    return "This data operation could not be completed safely. Please contact the administrator.";
+  }
+  if (lower.includes("violates foreign key constraint")) {
+    return "This record is linked to active or historical auction data and cannot be removed or altered.";
+  }
+  if (lower.includes("violates check constraint")) {
+    return "One or more entered values are outside the permitted auction rules.";
+  }
+  if (lower.includes("null value in column")) {
+    return "A required field is missing. Please fill in all required details and try again.";
+  }
+  if (lower.includes("invalid input syntax for type uuid")) {
+    return "Invalid item reference. Please refresh the page and try again.";
+  }
+  if (lower.includes("schema cache") || lower.includes("does not exist") || lower.includes("pgrst")) {
+    return "The application configuration is out of sync with the database. Please refresh or apply the latest database updates.";
+  }
+  if (lower.includes("access denied") || lower.includes("permission denied for")) {
+    return "You do not have administrator authorization to perform this action.";
+  }
+  if (lower.includes("jwt expired") || lower.includes("invalid jwt")) {
+    return "Your authentication session has expired. Please sign in again.";
+  }
+  return message.replace(/^database error[^:]*:\s*/i, "");
+}
+
+// src/server/routes/sessionRoutes.ts
+import { z } from "zod";
+
+// src/server/db.ts
+import { createClient } from "@supabase/supabase-js";
+function getRequiredEnvConfig() {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");
+  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.PUBLISHABLE_KEY || "").trim();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (!url || url.includes("your-project")) {
+    throw new Error(
+      "[ServerDB] Missing required server environment variable: SUPABASE_URL (or VITE_SUPABASE_URL)."
+    );
+  }
+  if (!anonKey || anonKey.includes("your-anon-key")) {
+    throw new Error(
+      "[ServerDB] Missing required server environment variable: SUPABASE_ANON_KEY (or VITE_SUPABASE_ANON_KEY)."
+    );
+  }
+  return { url, anonKey, serviceRoleKey };
+}
+var cachedServerSupabase = null;
+function getServerSupabase() {
+  if (!cachedServerSupabase) {
+    const { url, anonKey, serviceRoleKey } = getRequiredEnvConfig();
+    cachedServerSupabase = createClient(url, serviceRoleKey || anonKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false
+      }
+    });
+  }
+  return cachedServerSupabase;
+}
+var serverSupabase = new Proxy({}, {
+  get(_target, prop, receiver) {
+    const client = getServerSupabase();
+    const value = Reflect.get(client, prop, receiver);
+    return typeof value === "function" ? value.bind(client) : value;
+  }
+});
+function getAuthenticatedServerSupabase(userAccessToken) {
+  if (!userAccessToken) {
+    return getServerSupabase();
+  }
+  const { url, anonKey } = getRequiredEnvConfig();
+  return createClient(url, anonKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false
+    },
+    global: {
+      headers: {
+        Authorization: `Bearer ${userAccessToken}`
+      }
+    }
+  });
+}
+
+// src/server/auth.ts
+async function verifyUserAuth(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return {
+      authenticated: false,
+      user: null,
+      error: "Missing or malformed Authorization header. Expected Bearer token format."
+    };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  if (!token) {
+    return {
+      authenticated: false,
+      user: null,
+      error: "Empty authentication token provided."
+    };
+  }
+  try {
+    const {
+      data: { user },
+      error: userErr
+    } = await serverSupabase.auth.getUser(token);
+    if (userErr || !user) {
+      return {
+        authenticated: false,
+        user: null,
+        error: userErr?.message || "Invalid or expired session token."
+      };
+    }
+    const client = getAuthenticatedServerSupabase(token);
+    let isAdmin = false;
+    const { data: rpcResult, error: rpcError } = await client.rpc("is_auction_admin");
+    if (!rpcError && typeof rpcResult === "boolean") {
+      isAdmin = rpcResult;
+    } else {
+      const { data: adminRows, error: tableErr } = await client.from("app_admin_users").select("role").eq("user_id", user.id).in("role", ["auction_admin", "super_admin"]).limit(1);
+      if (!tableErr && Array.isArray(adminRows) && adminRows.length > 0) {
+        isAdmin = true;
+      }
+    }
+    if (!isAdmin && user.app_metadata?.role && ["auction_admin", "super_admin"].includes(user.app_metadata.role)) {
+      isAdmin = true;
+    }
+    return {
+      authenticated: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        role: user.app_metadata?.role,
+        isAdmin
+      }
+    };
+  } catch (err) {
+    console.error("[ServerAuth] Unexpected error during token verification:", err);
+    return {
+      authenticated: false,
+      user: null,
+      error: err.message || "Authentication verification error."
+    };
+  }
+}
+
+// src/server/routes/sessionRoutes.ts
+var uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var transitionStageSchema = z.object({
+  nextStage: z.enum([
+    "pool_a",
+    "pool_a_unsold",
+    "pool_b",
+    "pool_b_unsold",
+    "unsold_final",
+    "concluded"
+  ])
+});
+var updateInitialPurseSchema = z.object({
+  initialPursePerTeam: z.number({ message: "Initial purse per team must be a valid number." }).positive("Initial purse per team must be greater than zero.")
+});
+async function handleGetActiveSession() {
+  try {
+    const { data: liveSessions, error: liveErr } = await serverSupabase.from("auction_sessions").select("*").in("status", ["live", "paused"]).order("updated_at", { ascending: false }).limit(1);
+    if (liveErr) {
+      console.error("[SessionRoutes] Error querying live auction sessions:", liveErr);
+      return {
+        status: 500,
+        body: { error: `Failed to query live auction session: ${liveErr.message}` }
+      };
+    }
+    if (liveSessions && liveSessions.length > 0) {
+      return {
+        status: 200,
+        body: { session: liveSessions[0] }
+      };
+    }
+    const { data: upcomingSessions, error: upcomingErr } = await serverSupabase.from("auction_sessions").select("*").in("status", ["draft", "setup"]).order("updated_at", { ascending: false }).limit(1);
+    if (upcomingErr) {
+      console.error("[SessionRoutes] Error querying upcoming auction sessions:", upcomingErr);
+      return {
+        status: 500,
+        body: { error: `Failed to query setup auction session: ${upcomingErr.message}` }
+      };
+    }
+    if (upcomingSessions && upcomingSessions.length > 0) {
+      return {
+        status: 200,
+        body: { session: upcomingSessions[0] }
+      };
+    }
+    const { data: fallbackSessions, error: fallbackErr } = await serverSupabase.from("auction_sessions").select("*").order("created_at", { ascending: false }).limit(1);
+    if (fallbackErr) {
+      console.error("[SessionRoutes] Error querying fallback auction session:", fallbackErr);
+      return {
+        status: 500,
+        body: { error: `Failed to query fallback auction session: ${fallbackErr.message}` }
+      };
+    }
+    if (fallbackSessions && fallbackSessions.length > 0) {
+      return {
+        status: 200,
+        body: { session: fallbackSessions[0] }
+      };
+    }
+    return {
+      status: 404,
+      body: { error: "No auction sessions found in database." }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleGetActiveSession:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error while resolving active session." }
+    };
+  }
+}
+async function executeSessionLifecycleRpc(sessionId, rpcName, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  if (!uuidRegex.test(sessionId)) {
+    return { status: 400, body: { error: "Invalid sessionId (valid UUID required)." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc(rpcName, { p_session_id: sessionId });
+    if (error) {
+      const msg = error.message || `Failed to execute ${rpcName}.`;
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : 400;
+      return { status, body: { error: msg } };
+    }
+    const { data: updatedSession } = await client.from("auction_sessions").select("*").eq("id", sessionId).single();
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: data,
+        session: updatedSession || null
+      }
+    };
+  } catch (err) {
+    console.error(`[SessionRoutes] Unexpected error in ${rpcName}:`, err);
+    return { status: 500, body: { error: err.message || "Internal server error." } };
+  }
+}
+function handleStartSession(sessionId, authHeader) {
+  return executeSessionLifecycleRpc(sessionId, "osl_start_session", authHeader);
+}
+function handlePauseSession(sessionId, authHeader) {
+  return executeSessionLifecycleRpc(sessionId, "osl_pause_session", authHeader);
+}
+function handleResumeSession(sessionId, authHeader) {
+  return executeSessionLifecycleRpc(sessionId, "osl_resume_session", authHeader);
+}
+function handleStopSession(sessionId, authHeader) {
+  return executeSessionLifecycleRpc(sessionId, "osl_stop_session", authHeader);
+}
+async function handleTransitionStage(sessionId, rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  if (!uuidRegex.test(sessionId)) {
+    return { status: 400, body: { error: "Invalid sessionId (valid UUID required)." } };
+  }
+  const parsed = transitionStageSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: { error: "Validation Error", details: parsed.error.format() }
+    };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_transition_stage", {
+      p_session_id: sessionId,
+      p_next_stage: parsed.data.nextStage
+    });
+    if (error) {
+      const msg = error.message || "Failed to transition auction stage.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : 400;
+      return { status, body: { error: msg } };
+    }
+    const { data: updatedSession } = await client.from("auction_sessions").select("*").eq("id", sessionId).single();
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: data,
+        session: updatedSession || null
+      }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleTransitionStage:", err);
+    return { status: 500, body: { error: err.message || "Internal server error." } };
+  }
+}
+async function handleGetSetupSettings() {
+  try {
+    const { data, error } = await serverSupabase.from("auction_setup_settings").select("initial_purse_per_team, updated_at").eq("id", "default").single();
+    if (error) {
+      return {
+        status: 500,
+        body: { error: `Failed to fetch setup settings: ${error.message}` }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        initialPursePerTeam: Number(data?.initial_purse_per_team ?? 1e5),
+        updatedAt: data?.updated_at || null
+      }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleGetSetupSettings:", err);
+    return { status: 500, body: { error: err.message || "Internal server error." } };
+  }
+}
+async function handleUpdateSetupSettings(rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const parsed = updateInitialPurseSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: { error: "Validation Error", details: parsed.error.format() }
+    };
+  }
+  const { initialPursePerTeam } = parsed.data;
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data: upserted, error: upsertErr } = await client.from("auction_setup_settings").upsert(
+      {
+        id: "default",
+        initial_purse_per_team: initialPursePerTeam,
+        updated_at: (/* @__PURE__ */ new Date()).toISOString()
+      },
+      { onConflict: "id" }
+    ).select().single();
+    if (upsertErr) {
+      return {
+        status: 400,
+        body: { error: upsertErr.message || "Failed to save setup initial purse setting." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        initialPursePerTeam: Number(upserted.initial_purse_per_team)
+      }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleUpdateSetupSettings:", err);
+    return { status: 500, body: { error: err.message || "Internal server error." } };
+  }
+}
+async function handleCreateAndStartNewSession(rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const title = typeof rawBody?.title === "string" ? rawBody.title.trim() : null;
+  const seasonLabel = typeof rawBody?.seasonLabel === "string" ? rawBody.seasonLabel.trim() : null;
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_create_and_start_session", {
+      p_title: title || null,
+      p_season_label: seasonLabel || null
+    });
+    if (error) {
+      const msg = error.message || "Failed to create and start new auction session.";
+      const status = msg.includes("Access Denied") ? 403 : 400;
+      return { status, body: { error: msg } };
+    }
+    const newSessionId = data?.session_id;
+    let newSession = null;
+    if (newSessionId) {
+      const { data: sessRow } = await client.from("auction_sessions").select("*").eq("id", newSessionId).single();
+      newSession = sessRow || null;
+    }
+    return {
+      status: 201,
+      body: {
+        status: "success",
+        result: data,
+        session: newSession
+      }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleCreateAndStartNewSession:", err);
+    return { status: 500, body: { error: err.message || "Internal server error." } };
+  }
+}
+async function handleResetEntireAuctionData(authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_reset_entire_auction_data");
+    if (error) {
+      const msg = error.message || "Failed to reset auction data.";
+      const status = msg.includes("Access Denied") ? 403 : 400;
+      return { status, body: { error: msg } };
+    }
+    const freshSessionId = data?.fresh_session_id || null;
+    const dbPhotoPaths = Array.isArray(data?.deleted_photo_paths) ? data.deleted_photo_paths.filter((p) => typeof p === "string" && p.trim().length > 0) : [];
+    const storageClient = serverSupabase.storage.from("player-photos");
+    const allPaths = new Set(dbPhotoPaths);
+    const storageErrors = [];
+    const collectFolderFiles = async (prefix) => {
+      const { data: entries, error: listErr } = await storageClient.list(prefix, { limit: 1e3 });
+      if (listErr) {
+        storageErrors.push(`list(${prefix}): ${listErr.message}`);
+        return;
+      }
+      if (!Array.isArray(entries)) return;
+      for (const entry of entries) {
+        if (!entry.name) continue;
+        const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.id === null) {
+          await collectFolderFiles(fullPath);
+        } else {
+          allPaths.add(fullPath);
+        }
+      }
+    };
+    await collectFolderFiles("players");
+    const pathsToDelete = Array.from(allPaths);
+    const failedPaths = [];
+    for (let i = 0; i < pathsToDelete.length; i += 100) {
+      const batch = pathsToDelete.slice(i, i + 100);
+      const { error: removeErr } = await storageClient.remove(batch);
+      if (removeErr) {
+        const { error: adminRemoveErr } = await client.storage.from("player-photos").remove(batch);
+        if (adminRemoveErr) {
+          storageErrors.push(adminRemoveErr.message);
+          failedPaths.push(...batch);
+        }
+      }
+    }
+    if (failedPaths.length > 0 || storageErrors.length > 0) {
+      return {
+        status: 500,
+        body: {
+          error: `Database reset completed, but Storage photo cleanup was incomplete: ${storageErrors.join("; ")}`,
+          storageCleanupComplete: false,
+          freshSessionId,
+          failedPhotoPaths: failedPaths
+        }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        freshSessionId,
+        teamsResetCount: Number(data?.teams_reset_count ?? 5),
+        deletedPhotoCount: pathsToDelete.length,
+        storageCleanupComplete: true
+      }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleResetEntireAuctionData:", err);
+    return { status: 500, body: { error: err.message || "Internal server error resetting auction data." } };
+  }
+}
+
+// src/server/routes/teamRoutes.ts
+import { z as z2 } from "zod";
+var uuidRegex2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var updateTeamSchema = z2.object({
+  name: z2.string().trim().min(1, "Team name cannot be empty."),
+  captainName: z2.string().trim().min(1, "Captain name cannot be empty."),
+  captainRole: z2.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"], {
+    message: "Captain role must be Forward, Midfielder, Defender, or Goalkeeper."
+  })
+});
+var addRetainedPlayerSchema = z2.object({
+  sessionId: z2.string().regex(uuidRegex2, "Valid sessionId UUID is required."),
+  name: z2.string().trim().min(1, "Retained player name is required."),
+  role: z2.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"], {
+    message: "Role must be Forward, Midfielder, Defender, or Goalkeeper."
+  }),
+  photoPath: z2.string().trim().optional().nullable(),
+  playerId: z2.string().regex(uuidRegex2, "playerId must be a valid UUID.").optional().nullable()
+});
+async function handleGetTeamPurseBalances(sessionId) {
+  if (!sessionId || !uuidRegex2.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
+    };
+  }
+  try {
+    const { data: balances, error } = await serverSupabase.from("team_purse_balances").select("*").eq("session_id", sessionId).order("team_name", { ascending: true });
+    if (error) {
+      console.error("[TeamRoutes] Error querying team_purse_balances:", error);
+      return {
+        status: 500,
+        body: { error: `Database error querying purse balances: ${error.message}` }
+      };
+    }
+    return {
+      status: 200,
+      body: { balances: balances || [] }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleGetTeamPurseBalances:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error querying team purse balances." }
+    };
+  }
+}
+async function handleGetSquadMembers(sessionId, teamId) {
+  if (!sessionId || !uuidRegex2.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
+    };
+  }
+  if (teamId && !uuidRegex2.test(teamId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid query parameter: teamId must be a valid UUID." }
+    };
+  }
+  try {
+    let query = serverSupabase.from("team_squad_members").select(`
+        id,
+        session_id,
+        team_id,
+        player_id,
+        acquisition_type,
+        cost,
+        assigned_at,
+        player:players (
+          id,
+          name,
+          role,
+          role_detail,
+          pool,
+          dept,
+          photo_url,
+          photo_path,
+          is_captain,
+          is_retained,
+          notes
+        ),
+        lot:auction_lots (
+          id,
+          lot_number,
+          pool_at_draw,
+          outcome,
+          base_price,
+          current_bid,
+          final_price,
+          winning_team_id,
+          settled_at,
+          bids (
+            id,
+            bid_sequence,
+            bid_amount,
+            placed_at,
+            team:teams (
+              name
+            )
+          )
+        ),
+        team:teams (
+          id,
+          name,
+          short_code
+        )
+      `).eq("session_id", sessionId).order("assigned_at", { ascending: true });
+    if (teamId) {
+      query = query.eq("team_id", teamId);
+    }
+    const { data: squads, error } = await query;
+    if (error) {
+      console.error("[TeamRoutes] Error querying team_squad_members:", error);
+      return {
+        status: 500,
+        body: { error: `Database error querying squad members: ${error.message}` }
+      };
+    }
+    return {
+      status: 200,
+      body: { squads: squads || [] }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleGetSquadMembers:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error querying squad members." }
+    };
+  }
+}
+async function handleGetTeams() {
+  try {
+    const { data: teams, error } = await serverSupabase.from("teams").select("*").order("name", { ascending: true });
+    if (error) {
+      return {
+        status: 500,
+        body: { error: `Database error querying teams: ${error.message}` }
+      };
+    }
+    return {
+      status: 200,
+      body: { teams: teams || [] }
+    };
+  } catch (err) {
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error querying teams." }
+    };
+  }
+}
+async function handleUpdateTeam(teamId, rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return {
+      status: 401,
+      body: { error: "Unauthorized: Authentication required." }
+    };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to modify franchise information." }
+    };
+  }
+  const parseResult = updateTeamSchema.safeParse(rawBody);
+  if (!parseResult.success) {
+    return {
+      status: 400,
+      body: {
+        error: "Validation Error",
+        details: parseResult.error.format()
+      }
+    };
+  }
+  const { name, captainName, captainRole } = parseResult.data;
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const normalizedCaptain = captainName.trim().toLowerCase();
+    const [otherTeamsRes, stagedRes] = await Promise.all([
+      client.from("teams").select("id, name, captain_name"),
+      client.from("staging_players").select("id, name")
+    ]);
+    if (!otherTeamsRes.error && Array.isArray(otherTeamsRes.data)) {
+      const dupCap = otherTeamsRes.data.find(
+        (t) => t.id !== teamId && typeof t.captain_name === "string" && t.captain_name.trim().toLowerCase() === normalizedCaptain
+      );
+      if (dupCap) {
+        return {
+          status: 409,
+          body: {
+            error: `Captain "${captainName.trim()}" is already leading ${dupCap.name}. Please enter a unique captain name.`
+          }
+        };
+      }
+    }
+    if (!stagedRes.error && Array.isArray(stagedRes.data)) {
+      const dupStaged = stagedRes.data.find(
+        (p) => typeof p.name === "string" && p.name.trim().toLowerCase() === normalizedCaptain
+      );
+      if (dupStaged) {
+        return {
+          status: 409,
+          body: {
+            error: `"${captainName.trim()}" is already listed in the staged player roster. Remove or rename the staged player, or enter a unique captain name.`
+          }
+        };
+      }
+    }
+    const { data: rpcData, error: rpcError } = await client.rpc("osl_update_team", {
+      p_team_id: teamId,
+      p_name: name,
+      p_captain_name: captainName,
+      p_captain_role: captainRole
+    });
+    if (rpcError) {
+      const msg = rpcError.message || "Failed to update team via osl_update_team.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : msg.includes("Duplicate Team Name") || msg.includes("Validation Error") ? 400 : 500;
+      return {
+        status,
+        body: { error: msg }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        team: rpcData
+      }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleUpdateTeam:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error updating team." }
+    };
+  }
+}
+async function handleAddRetainedPlayer(teamId, rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to add retained players." }
+    };
+  }
+  if (!uuidRegex2.test(teamId)) {
+    return { status: 400, body: { error: "Invalid teamId (valid UUID required)." } };
+  }
+  const parsed = addRetainedPlayerSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: { error: "Validation Error", details: parsed.error.format() }
+    };
+  }
+  const { sessionId, name, role, photoPath, playerId } = parsed.data;
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_add_retained_player", {
+      p_session_id: sessionId,
+      p_team_id: teamId,
+      p_name: name,
+      p_role: role,
+      p_photo_path: photoPath ?? null,
+      p_player_id: playerId ?? null
+    });
+    if (error) {
+      const msg = error.message || "Failed to add retained player.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : msg.includes("Duplicate") || msg.includes("Conflict") ? 409 : msg.includes("Validation Error") ? 400 : 500;
+      return { status, body: { error: msg } };
+    }
+    return {
+      status: 201,
+      body: {
+        status: "success",
+        retainedPlayer: data
+      }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleAddRetainedPlayer:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error adding retained player." }
+    };
+  }
+}
+async function handleRemoveRetainedPlayer(teamId, playerId, sessionId, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to remove retained players." }
+    };
+  }
+  if (!uuidRegex2.test(teamId) || !uuidRegex2.test(playerId)) {
+    return { status: 400, body: { error: "Invalid teamId or playerId (valid UUID required)." } };
+  }
+  if (!sessionId || !uuidRegex2.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
+    };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_remove_retained_player", {
+      p_session_id: sessionId,
+      p_team_id: teamId,
+      p_player_id: playerId
+    });
+    if (error) {
+      const msg = error.message || "Failed to remove retained player.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : msg.includes("Protected Asset") ? 409 : 400;
+      return { status, body: { error: msg } };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: data
+      }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleRemoveRetainedPlayer:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error removing retained player." }
+    };
+  }
+}
+
+// src/server/routes/lotRoutes.ts
+var uuidRegex3 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function mapLotToResponse(lot) {
+  const bids = Array.isArray(lot.bids) ? lot.bids.sort((a, b) => (a.bid_sequence || 0) - (b.bid_sequence || 0)).map((b) => ({
+    id: b.id,
+    bidAmount: Number(b.bid_amount),
+    teamName: b.team?.name || "Unknown Team",
+    timestamp: new Date(b.placed_at).toLocaleTimeString("en-IN", { hour12: false })
+  })) : [];
+  return {
+    id: lot.id,
+    sessionId: lot.session_id,
+    lotNumber: lot.lot_number,
+    poolAtDraw: lot.pool_at_draw,
+    outcome: lot.outcome,
+    basePrice: Number(lot.base_price),
+    currentBid: Number(lot.current_bid),
+    leadingTeamId: lot.leading_team_id || null,
+    leadingTeamName: lot.leading_team?.name || null,
+    drawnAt: lot.drawn_at,
+    player: lot.player ? {
+      id: lot.player.id,
+      name: lot.player.name,
+      role: lot.player.role,
+      roleDetail: lot.player.role_detail || lot.player.role,
+      pool: lot.player.pool,
+      dept: lot.player.dept || "OSL Athlete",
+      photoUrl: lot.player.photo_url || "",
+      photoPath: lot.player.photo_path || null,
+      isCaptain: Boolean(lot.player.is_captain),
+      isRetained: Boolean(lot.player.is_retained)
+    } : null,
+    bids
+  };
+}
+async function handleDrawNextPlayer(sessionId, authHeader) {
+  const authResult = await verifyUserAuth(authHeader);
+  if (!authResult.authenticated || !authResult.user) {
+    return {
+      status: 401,
+      body: { error: "Unauthorized: Authentication required." }
+    };
+  }
+  if (!authResult.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to draw auction lots." }
+    };
+  }
+  if (!sessionId || !uuidRegex3.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: sessionId (valid UUID required)." }
+    };
+  }
+  const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  try {
+    const { data: session, error: sessionErr } = await client.from("auction_sessions").select("id, status, active_stage, active_lot_id, is_live_started").eq("id", sessionId).single();
+    if (sessionErr || !session) {
+      return {
+        status: 404,
+        body: { error: `Auction session not found: ${sessionErr?.message || sessionId}` }
+      };
+    }
+    if (session.status === "completed") {
+      return {
+        status: 400,
+        body: { error: "Auction session is completed. No further lots can be drawn." }
+      };
+    }
+    if (session.status === "paused") {
+      return {
+        status: 400,
+        body: { error: "Auction session is currently paused. Resume the session before drawing another player." }
+      };
+    }
+    if (session.status === "draft" || session.status === "setup") {
+      console.log(`[LotRoutes] Auto-activating auction session ${sessionId} via osl_start_session...`);
+      const { error: startErr } = await client.rpc("osl_start_session", {
+        p_session_id: sessionId
+      });
+      if (startErr) {
+        console.error("[LotRoutes] Failed to auto-start session:", startErr);
+        return {
+          status: 500,
+          body: { error: `Failed to activate auction session: ${startErr.message}` }
+        };
+      }
+    }
+    const { data: activeLots, error: activeErr } = await client.from("auction_lots").select("id, lot_number").eq("session_id", sessionId).eq("outcome", "active").limit(1);
+    if (activeErr) {
+      return {
+        status: 500,
+        body: { error: `Database error checking active lots: ${activeErr.message}` }
+      };
+    }
+    if (activeLots && activeLots.length > 0) {
+      return {
+        status: 409,
+        body: {
+          error: `An active lot (Lot #${activeLots[0].lot_number}) is currently on the auction block. Settle or cancel it before drawing another player.`,
+          code: "ACTIVE_LOT_EXISTS",
+          lotId: activeLots[0].id
+        }
+      };
+    }
+    const { data: drawResult, error: drawErr } = await client.rpc("osl_draw_next_player", {
+      p_session_id: sessionId
+    });
+    if (drawErr) {
+      console.error("[LotRoutes] Error executing osl_draw_next_player:", drawErr);
+      const msg = drawErr.message || "Database error executing player draw.";
+      if (msg.includes("Pool exhaustion")) {
+        return {
+          status: 400,
+          body: { error: msg, code: "POOL_EXHAUSTED" }
+        };
+      }
+      if (msg.includes("Queue empty")) {
+        return {
+          status: 400,
+          body: { error: msg, code: "UNSOLD_QUEUE_EMPTY" }
+        };
+      }
+      if (msg.includes("active lot is currently on the block")) {
+        return {
+          status: 409,
+          body: { error: msg, code: "ACTIVE_LOT_EXISTS" }
+        };
+      }
+      return {
+        status: 500,
+        body: { error: msg }
+      };
+    }
+    const lotId = drawResult?.lot_id;
+    if (!lotId) {
+      return {
+        status: 500,
+        body: { error: "Database function did not return a valid lot_id.", raw: drawResult }
+      };
+    }
+    const { data: lotRecord, error: fetchErr } = await client.from("auction_lots").select(`
+        id,
+        session_id,
+        lot_number,
+        pool_at_draw,
+        outcome,
+        base_price,
+        current_bid,
+        leading_team_id,
+        drawn_at,
+        player:players (*),
+        leading_team:teams!auction_lots_leading_team_id_fkey (*)
+      `).eq("id", lotId).single();
+    if (fetchErr || !lotRecord) {
+      console.warn("[LotRoutes] Lot created but failed to hydrate full record:", fetchErr);
+      return {
+        status: 201,
+        body: {
+          status: "success",
+          lot: {
+            id: lotId,
+            sessionId,
+            lotNumber: drawResult.lot_number,
+            basePrice: Number(drawResult.base_price),
+            currentBid: Number(drawResult.base_price),
+            playerId: drawResult.player_id
+          }
+        }
+      };
+    }
+    return {
+      status: 201,
+      body: {
+        status: "success",
+        lot: mapLotToResponse(lotRecord)
+      }
+    };
+  } catch (err) {
+    console.error("[LotRoutes] Unexpected error in handleDrawNextPlayer:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error while drawing player." }
+    };
+  }
+}
+async function handleGetActiveLot(sessionId) {
+  if (!sessionId || !uuidRegex3.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
+    };
+  }
+  try {
+    const { data: activeLots, error } = await serverSupabase.from("auction_lots").select(`
+        id,
+        session_id,
+        lot_number,
+        pool_at_draw,
+        outcome,
+        base_price,
+        current_bid,
+        leading_team_id,
+        drawn_at,
+        player:players (*),
+        leading_team:teams!auction_lots_leading_team_id_fkey (*),
+        bids:bids (
+          id,
+          bid_sequence,
+          bid_amount,
+          placed_at,
+          team:teams (name)
+        )
+      `).eq("session_id", sessionId).eq("outcome", "active").order("created_at", { ascending: false }).limit(1);
+    if (error) {
+      console.error("[LotRoutes] Error querying active lot:", error);
+      return {
+        status: 500,
+        body: { error: `Database error querying active lot: ${error.message}` }
+      };
+    }
+    if (!activeLots || activeLots.length === 0) {
+      return {
+        status: 200,
+        body: { lot: null }
+      };
+    }
+    return {
+      status: 200,
+      body: { lot: mapLotToResponse(activeLots[0]) }
+    };
+  } catch (err) {
+    console.error("[LotRoutes] Unexpected error in handleGetActiveLot:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error while fetching active lot." }
+    };
+  }
+}
+async function handleGetLotHistory(sessionId) {
+  if (!sessionId || !uuidRegex3.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
+    };
+  }
+  try {
+    const [lotsRes, squadsRes] = await Promise.all([
+      serverSupabase.from("auction_lots").select(`
+          id,
+          session_id,
+          player_id,
+          lot_number,
+          pool_at_draw,
+          outcome,
+          base_price,
+          current_bid,
+          final_price,
+          winning_team_id,
+          unsold_order,
+          drawn_at,
+          settled_at,
+          player:players (
+            id,
+            name,
+            role,
+            role_detail,
+            pool,
+            photo_url,
+            photo_path
+          ),
+          winning_team:teams!auction_lots_winning_team_id_fkey (
+            id,
+            name
+          ),
+          bids:bids (
+            id,
+            bid_sequence,
+            bid_amount,
+            placed_at,
+            team:teams (name)
+          )
+        `).eq("session_id", sessionId).in("outcome", ["sold", "unsold"]).order("settled_at", { ascending: false }).order("lot_number", { ascending: false }),
+      serverSupabase.from("team_squad_members").select("player_id").eq("session_id", sessionId)
+    ]);
+    if (lotsRes.error) {
+      return {
+        status: 500,
+        body: { error: `Database error querying auction history: ${lotsRes.error.message}` }
+      };
+    }
+    const allSettled = lotsRes.data || [];
+    const squadPlayerIds = new Set((squadsRes.data || []).map((s) => s.player_id));
+    const poolARound2Ids = new Set(
+      allSettled.filter((l) => l.pool_at_draw === "Pool A Unsold" || l.pool_at_draw === "Unsold Final").map((l) => l.player_id)
+    );
+    const poolBRound2Ids = new Set(
+      allSettled.filter((l) => l.pool_at_draw === "Pool B Unsold" || l.pool_at_draw === "Unsold Final").map((l) => l.player_id)
+    );
+    const poolAUnsoldQueue = allSettled.filter(
+      (l) => l.pool_at_draw === "Pool A" && l.outcome === "unsold" && !poolARound2Ids.has(l.player_id) && !squadPlayerIds.has(l.player_id)
+    ).sort((a, b) => (a.unsold_order || 0) - (b.unsold_order || 0)).map((l) => l.player_id);
+    const poolBUnsoldQueue = allSettled.filter(
+      (l) => l.pool_at_draw === "Pool B" && l.outcome === "unsold" && !poolBRound2Ids.has(l.player_id) && !squadPlayerIds.has(l.player_id)
+    ).sort((a, b) => (a.unsold_order || 0) - (b.unsold_order || 0)).map((l) => l.player_id);
+    const unsoldQueue = [...poolAUnsoldQueue, ...poolBUnsoldQueue];
+    const history = allSettled.map((l) => {
+      const settledDate = l.settled_at ? new Date(l.settled_at) : new Date(l.drawn_at);
+      const bids = Array.isArray(l.bids) ? l.bids.sort((a, b) => (a.bid_sequence || 0) - (b.bid_sequence || 0)).map((b) => ({
+        id: b.id,
+        bidAmount: Number(b.bid_amount),
+        teamName: b.team?.name || "Unknown Team",
+        timestamp: new Date(b.placed_at).toLocaleTimeString("en-IN", { hour12: false })
+      })) : [];
+      return {
+        id: l.id,
+        lotNumber: l.lot_number,
+        playerId: l.player_id,
+        playerName: l.player?.name || "Unknown Player",
+        role: l.player?.role || "Midfielder",
+        roleDetail: l.player?.role_detail || void 0,
+        pool: l.pool_at_draw === "Unsold Final" ? "Final Unsold" : l.pool_at_draw,
+        outcome: l.outcome,
+        basePrice: Number(l.base_price),
+        winningTeam: l.winning_team?.name || void 0,
+        finalPrice: l.final_price != null ? Number(l.final_price) : void 0,
+        photoUrl: l.player?.photo_url || void 0,
+        photoPath: l.player?.photo_path || null,
+        bids,
+        time: settledDate.toLocaleTimeString("en-IN", { hour12: false }),
+        settledAt: l.settled_at || l.drawn_at,
+        finalizedAt: settledDate.getTime()
+      };
+    });
+    return {
+      status: 200,
+      body: { history, unsoldQueue, poolAUnsoldQueue, poolBUnsoldQueue }
+    };
+  } catch (err) {
+    console.error("[LotRoutes] Unexpected error in handleGetLotHistory:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error querying lot history." }
+    };
+  }
+}
+async function handleMarkLotSold(lotId, body, authHeader) {
+  const authResult = await verifyUserAuth(authHeader);
+  if (!authResult.authenticated || !authResult.user) {
+    return {
+      status: 401,
+      body: { error: "Unauthorized: Authentication required." }
+    };
+  }
+  if (!authResult.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to settle lots." }
+    };
+  }
+  if (!lotId || !uuidRegex3.test(lotId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: lotId (valid UUID required)." }
+    };
+  }
+  const winningTeamId = body?.winningTeamId;
+  const finalPrice = Number(body?.finalPrice);
+  if (!winningTeamId || !uuidRegex3.test(winningTeamId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: winningTeamId (valid UUID required)." }
+    };
+  }
+  if (isNaN(finalPrice) || finalPrice <= 0) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: finalPrice (positive number required)." }
+    };
+  }
+  const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  try {
+    const { data: lot, error: lotErr } = await client.from("auction_lots").select("id, session_id, outcome, current_bid, leading_team_id").eq("id", lotId).single();
+    if (lotErr || !lot) {
+      return {
+        status: 404,
+        body: { error: `Lot not found: ${lotErr?.message || lotId}` }
+      };
+    }
+    if (lot.outcome === "sold") {
+      return {
+        status: 200,
+        body: { status: "already_settled", lotId }
+      };
+    }
+    if (lot.outcome !== "active") {
+      return {
+        status: 400,
+        body: { error: `Cannot settle lot: Lot ${lotId} is not active (Outcome: ${lot.outcome}).` }
+      };
+    }
+    if (!lot.leading_team_id) {
+      return {
+        status: 400,
+        body: {
+          error: "Cannot mark lot sold: No valid bid has been recorded for this lot. Use Mark Unsold if no team bid.",
+          code: "NO_VALID_BID"
+        }
+      };
+    }
+    if (lot.leading_team_id !== winningTeamId || Number(lot.current_bid) !== finalPrice) {
+      return {
+        status: 400,
+        body: {
+          error: "Bidding mismatch: Winning team and final price must match the recorded leading bid.",
+          code: "BID_MISMATCH"
+        }
+      };
+    }
+    const { data: soldResult, error: soldErr } = await client.rpc("osl_mark_lot_sold", {
+      p_lot_id: lotId,
+      p_winning_team_id: winningTeamId,
+      p_final_price: finalPrice
+    });
+    if (soldErr) {
+      console.error("[LotRoutes] Error executing osl_mark_lot_sold:", soldErr);
+      return {
+        status: 400,
+        body: { error: soldErr.message || "Database error settling lot as sold." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: soldResult
+      }
+    };
+  } catch (err) {
+    console.error("[LotRoutes] Unexpected error in handleMarkLotSold:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error while settling lot as sold." }
+    };
+  }
+}
+async function handleMarkLotUnsold(lotId, authHeader) {
+  const authResult = await verifyUserAuth(authHeader);
+  if (!authResult.authenticated || !authResult.user) {
+    return {
+      status: 401,
+      body: { error: "Unauthorized: Authentication required." }
+    };
+  }
+  if (!authResult.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to settle lots." }
+    };
+  }
+  if (!lotId || !uuidRegex3.test(lotId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: lotId (valid UUID required)." }
+    };
+  }
+  const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  try {
+    const { data: lot, error: lotErr } = await client.from("auction_lots").select("id, session_id, outcome, leading_team_id").eq("id", lotId).single();
+    if (lotErr || !lot) {
+      return {
+        status: 404,
+        body: { error: `Lot not found: ${lotErr?.message || lotId}` }
+      };
+    }
+    if (lot.outcome === "unsold") {
+      return {
+        status: 200,
+        body: { status: "already_unsold", lotId }
+      };
+    }
+    if (lot.outcome !== "active") {
+      return {
+        status: 400,
+        body: { error: `Cannot mark lot unsold: Lot ${lotId} is not active (Outcome: ${lot.outcome}).` }
+      };
+    }
+    const { data: unsoldResult, error: unsoldErr } = await client.rpc("osl_mark_lot_unsold", {
+      p_lot_id: lotId
+    });
+    if (unsoldErr) {
+      console.error("[LotRoutes] Error executing osl_mark_lot_unsold:", unsoldErr);
+      return {
+        status: 400,
+        body: { error: unsoldErr.message || "Database error marking lot unsold." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: unsoldResult
+      }
+    };
+  } catch (err) {
+    console.error("[LotRoutes] Unexpected error in handleMarkLotUnsold:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error while marking lot unsold." }
+    };
+  }
+}
+async function handleRecordBid(lotId, body, authHeader) {
+  const authResult = await verifyUserAuth(authHeader);
+  if (!authResult.authenticated || !authResult.user) {
+    return {
+      status: 401,
+      body: { error: "Unauthorized: Authentication required." }
+    };
+  }
+  if (!authResult.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to record bids." }
+    };
+  }
+  if (!lotId || !uuidRegex3.test(lotId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: lotId (valid UUID required)." }
+    };
+  }
+  const teamId = body?.teamId;
+  const amount = Number(body?.amount);
+  if (!teamId || !uuidRegex3.test(teamId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: teamId (valid UUID required)." }
+    };
+  }
+  if (isNaN(amount) || amount <= 0) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: amount (positive number required)." }
+    };
+  }
+  const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  try {
+    const { data: bidResult, error: bidErr } = await client.rpc("osl_record_bid", {
+      p_lot_id: lotId,
+      p_team_id: teamId,
+      p_amount: amount
+    });
+    if (bidErr) {
+      console.error("[LotRoutes] Error executing osl_record_bid:", bidErr);
+      return {
+        status: 400,
+        body: { error: bidErr.message || "Database error recording bid." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: bidResult
+      }
+    };
+  } catch (err) {
+    console.error("[LotRoutes] Unexpected error in handleRecordBid:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error while recording bid." }
+    };
+  }
+}
+
+// src/server/routes/playerRoutes.ts
+import { z as z3 } from "zod";
+var uuidRegex4 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+async function findStagingNameConflict(client, candidateName, excludeStagingId) {
+  const normalized = candidateName.trim().toLowerCase();
+  const [stagedRes, teamsRes, retainedRes] = await Promise.all([
+    client.from("staging_players").select("id, name"),
+    client.from("teams").select("id, name, captain_name"),
+    client.from("players").select("id, name").eq("is_retained", true).order("created_at", { ascending: false }).limit(50)
+  ]);
+  if (!stagedRes.error && Array.isArray(stagedRes.data)) {
+    const dup = stagedRes.data.find(
+      (p) => p.id !== excludeStagingId && typeof p.name === "string" && p.name.trim().toLowerCase() === normalized
+    );
+    if (dup) {
+      return `A player named "${candidateName.trim()}" already exists in the staged roster. Please enter a unique name.`;
+    }
+  }
+  if (!teamsRes.error && Array.isArray(teamsRes.data)) {
+    const capDup = teamsRes.data.find(
+      (t) => typeof t.captain_name === "string" && t.captain_name.trim().toLowerCase() === normalized
+    );
+    if (capDup) {
+      return `"${candidateName.trim()}" is already assigned as the Captain of ${capDup.name}. Please enter a unique player name.`;
+    }
+  }
+  if (!retainedRes.error && Array.isArray(retainedRes.data)) {
+    const retDup = retainedRes.data.find(
+      (p) => typeof p.name === "string" && p.name.trim().toLowerCase() === normalized
+    );
+    if (retDup) {
+      return `"${candidateName.trim()}" is already registered as a Retained Player. Please enter a unique player name.`;
+    }
+  }
+  return null;
+}
+var createPlayerSchema = z3.object({
+  name: z3.string().trim().min(1, "Player name is required."),
+  role: z3.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"]),
+  roleDetail: z3.string().trim().optional().nullable(),
+  pool: z3.enum(["Pool A", "Pool B"]).default("Pool A"),
+  dept: z3.string().trim().optional().nullable(),
+  photoUrl: z3.string().trim().url("Photo URL must be a valid URL.").optional().nullable().or(z3.literal("")),
+  photoPath: z3.string().trim().optional().nullable(),
+  isCaptain: z3.boolean().optional().default(false),
+  isRetained: z3.boolean().optional().default(false),
+  notes: z3.string().trim().optional().nullable()
+});
+var updatePlayerSchema = z3.object({
+  name: z3.string().trim().min(1, "Player name cannot be empty.").optional(),
+  role: z3.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"]).optional(),
+  roleDetail: z3.string().trim().optional().nullable(),
+  pool: z3.enum(["Pool A", "Pool B"]).optional(),
+  dept: z3.string().trim().optional().nullable(),
+  photoUrl: z3.string().trim().url("Photo URL must be a valid URL.").optional().nullable().or(z3.literal("")),
+  photoPath: z3.string().trim().optional().nullable(),
+  notes: z3.string().trim().optional().nullable()
+});
+async function handleGetPlayers(sessionId, scope, authHeader) {
+  if (sessionId && !uuidRegex4.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid query parameter: sessionId must be a valid UUID." }
+    };
+  }
+  try {
+    const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+    const readClient = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+    const poolBasePrices = {
+      "Pool A": 8e3,
+      "Pool B": 4e3
+    };
+    if (sessionId) {
+      const { data: configsData, error: configsErr } = await readClient.from("pool_configurations").select("pool_name, base_price").eq("session_id", sessionId);
+      if (!configsErr && Array.isArray(configsData)) {
+        for (const cfg of configsData) {
+          if (cfg.pool_name === "Pool A" || cfg.pool_name === "Pool B") {
+            poolBasePrices[cfg.pool_name] = Number(cfg.base_price);
+          }
+        }
+      }
+    }
+    if (scope === "staging") {
+      const { data: staged, error: stagedErr } = await readClient.from("staging_players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true });
+      if (stagedErr) {
+        return {
+          status: 500,
+          body: { error: `Database error querying staging players: ${stagedErr.message}` }
+        };
+      }
+      const mappedStaging = (staged || []).map((p, idx) => ({
+        id: p.id,
+        lotNumber: idx + 1,
+        name: p.name,
+        role: p.role,
+        roleDetail: p.role_detail || p.role,
+        pool: p.pool,
+        basePrice: poolBasePrices[p.pool] ?? 4e3,
+        dept: p.dept || void 0,
+        photoUrl: p.photo_url || void 0,
+        photoPath: p.photo_path || void 0,
+        status: "available",
+        isCaptain: false,
+        isRetained: false,
+        hasProtectedHistory: false,
+        notes: p.notes || void 0
+      }));
+      return {
+        status: 200,
+        body: { players: mappedStaging }
+      };
+    }
+    const { data: players, error: playersErr } = await serverSupabase.from("players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true });
+    if (playersErr) {
+      return {
+        status: 500,
+        body: { error: `Database error querying players: ${playersErr.message}` }
+      };
+    }
+    const lotByPlayerId = /* @__PURE__ */ new Map();
+    const squadByPlayerId = /* @__PURE__ */ new Map();
+    if (sessionId) {
+      const [lotsRes, squadsRes] = await Promise.all([
+        serverSupabase.from("auction_lots").select(`
+            id,
+            player_id,
+            lot_number,
+            pool_at_draw,
+            outcome,
+            base_price,
+            final_price,
+            winning_team_id,
+            settled_at,
+            winning_team:teams!auction_lots_winning_team_id_fkey (name)
+          `).eq("session_id", sessionId).order("lot_number", { ascending: false }),
+        serverSupabase.from("team_squad_members").select("player_id, team_id, acquisition_type, cost, team:teams(name)").eq("session_id", sessionId)
+      ]);
+      if (!lotsRes.error && Array.isArray(lotsRes.data)) {
+        for (const lot of lotsRes.data) {
+          if (lot.outcome === "cancelled") continue;
+          if (!lotByPlayerId.has(lot.player_id)) {
+            lotByPlayerId.set(lot.player_id, lot);
+          }
+        }
+      }
+      if (!squadsRes.error && Array.isArray(squadsRes.data)) {
+        for (const sm of squadsRes.data) {
+          squadByPlayerId.set(sm.player_id, sm);
+        }
+      }
+    }
+    const sessionScopedPlayers = sessionId ? (players || []).filter(
+      (p) => p.session_id === sessionId || squadByPlayerId.has(p.id) || lotByPlayerId.has(p.id)
+    ) : players || [];
+    const mapped = sessionScopedPlayers.map((p, idx) => {
+      const latestLot = lotByPlayerId.get(p.id);
+      const squadEntry = squadByPlayerId.get(p.id);
+      let status = "available";
+      if (squadEntry || latestLot?.outcome === "sold" || p.is_captain || p.is_retained) {
+        status = "sold";
+      } else if (latestLot?.outcome === "unsold") {
+        status = "unsold";
+      }
+      return {
+        id: p.id,
+        lotNumber: latestLot?.lot_number || idx + 1,
+        name: p.name,
+        role: p.role,
+        roleDetail: p.role_detail || p.role,
+        pool: p.pool,
+        basePrice: latestLot ? Number(latestLot.base_price) : poolBasePrices[p.pool] ?? 4e3,
+        dept: p.dept || void 0,
+        photoUrl: p.photo_url || void 0,
+        photoPath: p.photo_path || void 0,
+        status,
+        soldPrice: squadEntry ? Number(squadEntry.cost) : latestLot?.final_price != null ? Number(latestLot.final_price) : void 0,
+        winningTeam: squadEntry?.team?.name || latestLot?.winning_team?.name || void 0,
+        teamId: squadEntry?.team_id || latestLot?.winning_team_id || void 0,
+        isCaptain: Boolean(p.is_captain),
+        isRetained: Boolean(p.is_retained),
+        hasProtectedHistory: Boolean(
+          p.is_captain || p.is_retained || squadEntry || latestLot && ["active", "sold", "unsold"].includes(latestLot.outcome)
+        ),
+        notes: p.notes || void 0
+      };
+    });
+    return {
+      status: 200,
+      body: { players: mapped }
+    };
+  } catch (err) {
+    console.error("[PlayerRoutes] Unexpected error in handleGetPlayers:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error querying players." }
+    };
+  }
+}
+async function handleCreatePlayer(rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const parsed = createPlayerSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: { error: "Validation Error", details: parsed.error.format() }
+    };
+  }
+  const data = parsed.data;
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const conflictMsg = await findStagingNameConflict(client, data.name);
+    if (conflictMsg) {
+      return {
+        status: 409,
+        body: { error: conflictMsg }
+      };
+    }
+    const { data: inserted, error: insertErr } = await client.from("staging_players").insert({
+      name: data.name,
+      role: data.role,
+      role_detail: data.roleDetail || `${data.role} (${data.role.slice(0, 3).toUpperCase()})`,
+      pool: data.pool,
+      dept: data.dept || null,
+      photo_url: data.photoUrl || null,
+      photo_path: data.photoPath || null,
+      notes: data.notes || null
+    }).select().single();
+    if (insertErr) {
+      const status = insertErr.code === "23505" ? 409 : 400;
+      return {
+        status,
+        body: { error: insertErr.message || "Failed to create player." }
+      };
+    }
+    return {
+      status: 201,
+      body: {
+        status: "success",
+        player: inserted
+      }
+    };
+  } catch (err) {
+    console.error("[PlayerRoutes] Unexpected error in handleCreatePlayer:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error creating player." }
+    };
+  }
+}
+async function handleUpdatePlayer(playerId, rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  if (!uuidRegex4.test(playerId)) {
+    return { status: 400, body: { error: "Invalid player ID (valid UUID required)." } };
+  }
+  const parsed = updatePlayerSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: { error: "Validation Error", details: parsed.error.format() }
+    };
+  }
+  const data = parsed.data;
+  if (Object.keys(data).length === 0) {
+    return { status: 400, body: { error: "No fields provided for update." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    if (data.name !== void 0) {
+      const conflictMsg = await findStagingNameConflict(client, data.name, playerId);
+      if (conflictMsg) {
+        return {
+          status: 409,
+          body: { error: conflictMsg }
+        };
+      }
+    }
+    const updatePayload = {
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (data.name !== void 0) updatePayload.name = data.name;
+    if (data.role !== void 0) updatePayload.role = data.role;
+    if (data.roleDetail !== void 0) updatePayload.role_detail = data.roleDetail;
+    if (data.pool !== void 0) updatePayload.pool = data.pool;
+    if (data.dept !== void 0) updatePayload.dept = data.dept;
+    if (data.photoUrl !== void 0) updatePayload.photo_url = data.photoUrl || null;
+    if (data.photoPath !== void 0) updatePayload.photo_path = data.photoPath || null;
+    if (data.notes !== void 0) updatePayload.notes = data.notes;
+    const { data: updated, error: updateErr } = await client.from("staging_players").update(updatePayload).eq("id", playerId).select().single();
+    if (updateErr) {
+      const status = updateErr.code === "23505" ? 409 : updateErr.code === "PGRST116" ? 404 : 400;
+      return {
+        status,
+        body: { error: updateErr.message || "Failed to update player." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        player: updated
+      }
+    };
+  } catch (err) {
+    console.error("[PlayerRoutes] Unexpected error in handleUpdatePlayer:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error updating player." }
+    };
+  }
+}
+async function handleDeletePlayer(playerId, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  if (!uuidRegex4.test(playerId)) {
+    return { status: 400, body: { error: "Invalid player ID (valid UUID required)." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data: stagedPlayer, error: fetchErr } = await client.from("staging_players").select("id, name, photo_path").eq("id", playerId).single();
+    if (fetchErr || !stagedPlayer) {
+      return { status: 404, body: { error: "Staged player not found." } };
+    }
+    const { error: deleteErr } = await client.from("staging_players").delete().eq("id", playerId);
+    if (deleteErr) {
+      return {
+        status: 400,
+        body: { error: deleteErr.message || "Failed to delete staged player." }
+      };
+    }
+    let deletablePhotoPath = stagedPlayer.photo_path || null;
+    if (deletablePhotoPath) {
+      const { data: refPlayers } = await client.from("players").select("id").eq("photo_path", deletablePhotoPath).limit(1);
+      if (refPlayers && refPlayers.length > 0) {
+        deletablePhotoPath = null;
+      }
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        deletedId: playerId,
+        deletedPhotoPath: deletablePhotoPath
+      }
+    };
+  } catch (err) {
+    console.error("[PlayerRoutes] Unexpected error in handleDeletePlayer:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error deleting player." }
+    };
+  }
+}
+async function handleEmergencyRemoveStagedPlayers(authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required." }
+    };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_emergency_remove_staged_players");
+    if (error) {
+      const msg = error.message || "Failed to remove staged players.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("Conflict") ? 409 : 400;
+      return { status, body: { error: msg } };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        deletedCount: Number(data?.deleted_count ?? 0),
+        preservedProtectedCount: Number(data?.preserved_protected_count ?? 0),
+        deletedPhotoPaths: Array.isArray(data?.deleted_photo_paths) ? data.deleted_photo_paths : []
+      }
+    };
+  } catch (err) {
+    console.error("[PlayerRoutes] Unexpected error in handleEmergencyRemoveStagedPlayers:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error removing staged players." }
+    };
+  }
+}
+
+// src/server/routes/poolRoutes.ts
+import { z as z4 } from "zod";
+var uuidRegex5 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var poolConfigItemSchema = z4.object({
+  poolName: z4.enum(["Pool A", "Pool B", "Unsold Final"]),
+  basePrice: z4.number().nonnegative("Base price must be non-negative."),
+  minBidIncrement: z4.number().positive("Minimum bid increment must be positive.")
+});
+var updatePoolConfigsSchema = z4.object({
+  sessionId: z4.string().regex(uuidRegex5, "Valid sessionId UUID is required."),
+  configurations: z4.array(poolConfigItemSchema).min(1, "At least one pool configuration is required.")
+});
+async function handleGetPoolConfigurations(sessionId) {
+  if (!sessionId || !uuidRegex5.test(sessionId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
+    };
+  }
+  try {
+    const { data, error } = await serverSupabase.from("pool_configurations").select("*").eq("session_id", sessionId).order("pool_name", { ascending: true });
+    if (error) {
+      return {
+        status: 500,
+        body: { error: `Database error querying pool configurations: ${error.message}` }
+      };
+    }
+    return {
+      status: 200,
+      body: { configurations: data || [] }
+    };
+  } catch (err) {
+    console.error("[PoolRoutes] Unexpected error in handleGetPoolConfigurations:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error querying pool configurations." }
+    };
+  }
+}
+async function handleUpdatePoolConfigurations(rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const parsed = updatePoolConfigsSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: { error: "Validation Error", details: parsed.error.format() }
+    };
+  }
+  const { sessionId, configurations } = parsed.data;
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data: activeLots, error: lotErr } = await client.from("auction_lots").select("id, lot_number").eq("session_id", sessionId).eq("outcome", "active").limit(1);
+    if (lotErr) {
+      return {
+        status: 500,
+        body: { error: `Database error checking active lots: ${lotErr.message}` }
+      };
+    }
+    if (activeLots && activeLots.length > 0) {
+      return {
+        status: 409,
+        body: {
+          error: `Cannot update pool configuration while Lot #${activeLots[0].lot_number} is active on the auction block.`
+        }
+      };
+    }
+    const rows = configurations.map((c) => ({
+      session_id: sessionId,
+      pool_name: c.poolName,
+      base_price: c.basePrice,
+      min_bid_increment: c.minBidIncrement,
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    }));
+    const { data: upserted, error: upsertErr } = await client.from("pool_configurations").upsert(rows, { onConflict: "session_id,pool_name" }).select();
+    if (upsertErr) {
+      return {
+        status: 400,
+        body: { error: upsertErr.message || "Failed to save pool configurations." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        configurations: upserted || []
+      }
+    };
+  } catch (err) {
+    console.error("[PoolRoutes] Unexpected error in handleUpdatePoolConfigurations:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error updating pool configurations." }
+    };
+  }
+}
+
+// src/server/router.ts
+function parseBody(req) {
+  const preParsed = req.body;
+  if (req.readableEnded && preParsed !== void 0) {
+    if (typeof preParsed === "string") {
+      if (!preParsed.trim()) return Promise.resolve({});
+      try {
+        return Promise.resolve(JSON.parse(preParsed));
+      } catch {
+        return Promise.reject(new Error("Invalid JSON payload"));
+      }
+    }
+    return Promise.resolve(preParsed ?? {});
+  }
+  return new Promise((resolve, reject) => {
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString();
+      if (body.length > 1e6) {
+        req.destroy();
+        reject(new Error("Payload too large"));
+      }
+    });
+    req.on("end", () => {
+      if (!body.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(body));
+      } catch (err) {
+        reject(new Error("Invalid JSON payload"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+var DEFAULT_ALLOWED_ORIGINS = ["http://localhost:5173", "http://127.0.0.1:5173"];
+function getAllowedCorsOrigins() {
+  const raw = process.env.CORS_ALLOWED_ORIGINS;
+  const vercelOrigins = [
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "",
+    process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : ""
+  ].filter(Boolean);
+  if (!raw || !raw.trim()) {
+    return Array.from(/* @__PURE__ */ new Set([...DEFAULT_ALLOWED_ORIGINS, ...vercelOrigins]));
+  }
+  const parsed = raw.split(",").map((o) => o.trim()).filter(Boolean);
+  return parsed.length > 0 ? parsed : Array.from(/* @__PURE__ */ new Set([...DEFAULT_ALLOWED_ORIGINS, ...vercelOrigins]));
+}
+function buildCorsHeaders(origin) {
+  const headers = {
+    Vary: "Origin",
+    "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization"
+  };
+  if (origin && getAllowedCorsOrigins().includes(origin)) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+  return headers;
+}
+function sendResponse(res, statusCode, data, origin, headers = {}) {
+  let normalizedData = data;
+  if (statusCode >= 400 && data && typeof data === "object" && typeof data.error === "string") {
+    const rawMsg = data.error;
+    const friendlyMsg = sanitizeUserFacingError(rawMsg);
+    if (friendlyMsg !== rawMsg) {
+      console.warn(`[OSL API Sanitized Error ${statusCode}]`, rawMsg);
+      normalizedData = { ...data, error: friendlyMsg };
+    }
+  }
+  const payload = JSON.stringify(normalizedData);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(payload),
+    ...buildCorsHeaders(origin),
+    ...headers
+  });
+  res.end(payload);
+}
+async function handleApiRequest(req, res) {
+  const host = req.headers.host || "localhost";
+  const reqUrl = new URL(req.url || "/", `http://${host}`);
+  const pathname = reqUrl.pathname.replace(/\/+$/, "") || "/";
+  const method = (req.method || "GET").toUpperCase();
+  const authHeader = req.headers.authorization;
+  const origin = typeof req.headers.origin === "string" ? req.headers.origin : void 0;
+  const reply = (statusCode, data) => sendResponse(res, statusCode, data, origin);
+  console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
+  if (method === "OPTIONS") {
+    res.writeHead(204, {
+      ...buildCorsHeaders(origin),
+      "Access-Control-Max-Age": "86400"
+    });
+    res.end();
+    return;
+  }
+  try {
+    if (pathname === "/api/health" && method === "GET") {
+      reply(200, {
+        status: "healthy",
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        service: "OSL Auction Engine Backend API"
+      });
+      return;
+    }
+    if ((pathname === "/api/sessions/active" || pathname === "/api/auction/active-session") && method === "GET") {
+      const result = await handleGetActiveSession();
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/teams/balances" && method === "GET") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const result = await handleGetTeamPurseBalances(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/teams/squads" && method === "GET") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const teamId = reqUrl.searchParams.get("teamId");
+      const result = await handleGetSquadMembers(sessionId, teamId);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/teams" && method === "GET") {
+      const result = await handleGetTeams();
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/lots/active" && method === "GET") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const result = await handleGetActiveLot(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/lots/draw" && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const sessionId = body?.sessionId || reqUrl.searchParams.get("sessionId");
+      const result = await handleDrawNextPlayer(sessionId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const soldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/sold$/);
+    if (soldLotMatch && method === "POST") {
+      const lotId = soldLotMatch[1];
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleMarkLotSold(lotId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const unsoldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/unsold$/);
+    if (unsoldLotMatch && method === "POST") {
+      const lotId = unsoldLotMatch[1];
+      const result = await handleMarkLotUnsold(lotId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const bidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/bid$/);
+    if (bidLotMatch && method === "POST") {
+      const lotId = bidLotMatch[1];
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleRecordBid(lotId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const patchTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)$/);
+    if (patchTeamMatch && method === "PATCH") {
+      const teamId = patchTeamMatch[1];
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUpdateTeam(teamId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const addRetainedMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/retained$/);
+    if (addRetainedMatch && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleAddRetainedPlayer(addRetainedMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const removeRetainedMatch = pathname.match(
+      /^\/api\/teams\/([0-9a-fA-F-]+)\/retained\/([0-9a-fA-F-]+)$/
+    );
+    if (removeRetainedMatch && method === "DELETE") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const result = await handleRemoveRetainedPlayer(
+        removeRetainedMatch[1],
+        removeRetainedMatch[2],
+        sessionId,
+        authHeader
+      );
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/lots/history" && method === "GET") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const result = await handleGetLotHistory(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/players" && method === "GET") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const scope = reqUrl.searchParams.get("scope");
+      const result = await handleGetPlayers(sessionId, scope, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/players" && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleCreatePlayer(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/players/emergency-reset" && method === "POST") {
+      const result = await handleEmergencyRemoveStagedPlayers(authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const playerMatch = pathname.match(/^\/api\/players\/([0-9a-fA-F-]+)$/);
+    if (playerMatch && method === "PATCH") {
+      const playerId = playerMatch[1];
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUpdatePlayer(playerId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (playerMatch && method === "DELETE") {
+      const playerId = playerMatch[1];
+      const result = await handleDeletePlayer(playerId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/pool-configurations" && method === "GET") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const result = await handleGetPoolConfigurations(sessionId);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/pool-configurations" && method === "PUT") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUpdatePoolConfigurations(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/sessions/new" && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleCreateAndStartNewSession(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/sessions/reset-all" && method === "POST") {
+      const result = await handleResetEntireAuctionData(authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const startSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/start$/);
+    if (startSessionMatch && method === "POST") {
+      const result = await handleStartSession(startSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const pauseSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/pause$/);
+    if (pauseSessionMatch && method === "POST") {
+      const result = await handlePauseSession(pauseSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const resumeSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/resume$/);
+    if (resumeSessionMatch && method === "POST") {
+      const result = await handleResumeSession(resumeSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const stopSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/stop$/);
+    if (stopSessionMatch && method === "POST") {
+      const result = await handleStopSession(stopSessionMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const transitionSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/transition$/);
+    if (transitionSessionMatch && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleTransitionStage(transitionSessionMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/setup/settings" && method === "GET") {
+      const result = await handleGetSetupSettings();
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/setup/settings" && method === "PATCH") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUpdateSetupSettings(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    reply(404, {
+      error: "Not Found",
+      message: `API endpoint '${method} ${pathname}' does not exist on this server.`
+    });
+  } catch (err) {
+    console.error(`[API Router Error] Unhandled exception on ${method} ${pathname}:`, err);
+    reply(500, {
+      error: "Internal Server Error",
+      message: err.message || "An unexpected server error occurred."
+    });
+  }
+}
+
+// src/server/vercelHandler.ts
+var config = {
+  api: {
+    bodyParser: false
+  }
+};
+async function handler(req, res) {
+  await handleApiRequest(req, res);
+}
+export {
+  config,
+  handler as default
+};
