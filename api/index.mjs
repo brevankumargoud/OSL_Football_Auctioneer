@@ -2333,7 +2333,19 @@ var config = {
     bodyParser: false
   }
 };
+function normalizeVercelRequestUrl(rawUrl) {
+  const url = new URL(rawUrl || "/", "http://localhost");
+  const rewrittenPath = url.searchParams.get("__path");
+  url.searchParams.delete("__path");
+  if (rewrittenPath !== null && (url.pathname === "/api/index.mjs" || url.pathname === "/api/index")) {
+    const cleanSubpath = rewrittenPath.replace(/^\/+/, "");
+    url.pathname = cleanSubpath ? `/api/${cleanSubpath}` : "/api";
+  }
+  const search = url.searchParams.toString();
+  return search ? `${url.pathname}?${search}` : url.pathname;
+}
 async function handler(req, res) {
+  req.url = normalizeVercelRequestUrl(req.url);
   await handleApiRequest(req, res);
 }
 export {

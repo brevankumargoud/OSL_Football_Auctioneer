@@ -10,7 +10,7 @@ await build({
   target: 'node20',
   format: 'esm',
   packages: 'external',
-  outfile: 'api/[...path].mjs',
+  outfile: 'api/index.mjs',
 });
 
-console.log('[build-api] Bundled Vercel serverless function -> api/[...path].mjs');
+console.log('[build-api] Bundled Vercel serverless function -> api/index.mjs');
