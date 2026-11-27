@@ -41,6 +41,19 @@ import {
 } from './routes/poolRoutes.ts';
 
 function parseBody(req: IncomingMessage): Promise<any> {
+  const preParsed = (req as IncomingMessage & { body?: unknown }).body;
+  if (req.readableEnded && preParsed !== undefined) {
+    if (typeof preParsed === 'string') {
+      if (!preParsed.trim()) return Promise.resolve({});
+      try {
+        return Promise.resolve(JSON.parse(preParsed));
+      } catch {
+        return Promise.reject(new Error('Invalid JSON payload'));
+      }
+    }
+    return Promise.resolve(preParsed ?? {});
+  }
+
   return new Promise((resolve, reject) => {
     let body = '';
     req.on('data', (chunk) => {
@@ -70,14 +83,23 @@ const DEFAULT_ALLOWED_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173
 
 function getAllowedCorsOrigins(): string[] {
   const raw = process.env.CORS_ALLOWED_ORIGINS;
+  const vercelOrigins = [
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+    process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+      : '',
+  ].filter(Boolean);
+
   if (!raw || !raw.trim()) {
-    return DEFAULT_ALLOWED_ORIGINS;
+    return Array.from(new Set([...DEFAULT_ALLOWED_ORIGINS, ...vercelOrigins]));
   }
   const parsed = raw
     .split(',')
     .map((o) => o.trim())
     .filter(Boolean);
-  return parsed.length > 0 ? parsed : DEFAULT_ALLOWED_ORIGINS;
+  return parsed.length > 0
+    ? parsed
+    : Array.from(new Set([...DEFAULT_ALLOWED_ORIGINS, ...vercelOrigins]));
 }
 
 function buildCorsHeaders(origin?: string): Record<string, string> {
