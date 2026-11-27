@@ -124,4 +124,4 @@ OSL builds to a static SPA (`dist/`) paired with the Node.js API server (`server
 
 ---
 
-**Built by Revan Kumar**
+**Built by Revan Kumar Goud Bommagoni**
