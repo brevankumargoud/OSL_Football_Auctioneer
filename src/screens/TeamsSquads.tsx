@@ -1,5 +1,4 @@
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
 import { Player, PlayerRole } from '../types';
 import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
@@ -176,32 +175,6 @@ export const TeamsSquads: React.FC = () => {
           >
             Retry Database Connection
           </button>
-        </div>
-      </main>
-    );
-  }
-
-  // 2.5 Draft/Unstarted Session Gate (do not expose setup teams/players until Start Auction is clicked)
-  if (!activeSession || activeSession.status === 'draft') {
-    return (
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-24 pb-12 flex items-center justify-center">
-        <div className="bg-card-slate rounded-2xl border border-border-slate p-10 max-w-xl w-full text-center flex flex-col items-center gap-4 shadow-xl">
-          <div className="w-16 h-16 rounded-full bg-surface-dark border border-border-slate flex items-center justify-center text-accent-lime">
-            <span className="material-symbols-outlined text-3xl">groups</span>
-          </div>
-          <h1 className="font-headline text-3xl sm:text-4xl font-bold uppercase tracking-tight text-text-warm">
-            Auction Has Not Started Yet
-          </h1>
-          <p className="font-mono text-sm text-text-muted leading-relaxed">
-            Teams, captains, and franchise squads will appear here once you finalize your setup and click <strong className="text-accent-lime">Start Auction</strong> in Auction Setup.
-          </p>
-          <Link
-            to="/setup"
-            className="mt-2 px-6 py-3 rounded-lg bg-accent-lime hover:bg-lime-dim text-background font-headline text-lg font-bold uppercase tracking-wider transition-all flex items-center gap-2 shadow-md"
-          >
-            <span className="material-symbols-outlined text-xl">settings</span>
-            <span>Go to Auction Setup</span>
-          </Link>
         </div>
       </main>
     );
