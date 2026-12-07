@@ -43,6 +43,7 @@ All API endpoints are implemented in pure Node.js HTTP handlers under `src/serve
 - **Serving Modes:**
   - **Development:** `src/server/vitePlugin.ts` mounts `handleApiRequest` directly on Vite's dev server for `/api/*` requests.
   - **Standalone Server:** `server.ts` creates an `http.createServer` instance listening on `HOST:PORT` (default `0.0.0.0:3001`).
+  - **Vercel Serverless:** `src/server/vercelHandler.ts` (bundled into `api/index.mjs` by `scripts/build-api.mjs`) serves all `/api/*` requests via `vercel.json` rewrites (`/api/(.*)` → `/api/index.mjs?__path=$1`), disabling Vercel's default `bodyParser` and restoring the `/api/*` pathname before delegating to `handleApiRequest`. `router.ts` also supports pre-parsed `req.body` fallbacks and automatically allows `VERCEL_URL` and `VERCEL_PROJECT_PRODUCTION_URL` origins when `CORS_ALLOWED_ORIGINS` is unset.
 
 ---
 
@@ -58,4 +59,4 @@ All API endpoints are implemented in pure Node.js HTTP handlers under `src/serve
 
 1. **Staging vs. Session Player Isolation:** Auction Setup manages `public.staging_players`, while live/historical auctions operate on session-scoped `public.players` rows cloned with fresh UUIDs on session start. This allows deleting or resetting staged players without affecting historical bids, lots, squads, or ledgers.
 2. **Database-First Financial & State Authority:** Critical state transitions (`osl_draw_next_player`, `osl_record_bid`, `osl_mark_lot_sold`, `osl_mark_lot_unsold`, `osl_transition_stage`, `osl_stop_session`, `osl_reset_entire_auction_data`) run atomically inside PostgreSQL `SECURITY DEFINER` RPCs rather than multi-step client-side queries.
-3. **Draft-Session Isolation:** When `activeSession.status === 'draft'`, non-setup screens (`AuctionDashboard`, `LiveAuctionRoom`, `TeamsSquads`, `AuctionHistoryUnsold`) display standby views so pre-auction configuration never leaks as live data until **Start Auction** is clicked.
+3. **Draft-Session Isolation:** When `activeSession.status === 'draft'`, `AuctionDashboard`, `LiveAuctionRoom`, and `AuctionHistoryUnsold` display standby views so pre-auction configuration never leaks as live bidding data until **Start Auction** is clicked. `TeamsSquads` (`/teams`) remains accessible in draft state so administrators can manage retained players prior to starting the live auction.

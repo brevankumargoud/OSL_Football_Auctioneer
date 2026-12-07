@@ -13,7 +13,7 @@ This guide explains how to configure and operate the **OSL Auction Engine** on a
 
 ## 2. Initial Auction Setup (`/setup`)
 
-Before an auction session is started, **Auction Dashboard**, **Live Auction Room**, **Teams & Squads**, and **History & Unsold** remain in standby mode so unfinished setup edits never appear as live auction data.
+Before an auction session is started, **Auction Dashboard**, **Live Auction Room**, and **History & Unsold** remain in standby mode so unfinished setup edits never appear as live auction data. **Teams & Squads** (`/teams`) remains unlocked before the auction starts so you can add or remove retained players during pre-auction setup.
 
 ### A. Configure Participating Teams & Captains
 1. Under **Participating Teams**, click the **pencil (`edit`)** icon on any of the 5 team cards.
@@ -41,9 +41,10 @@ Before an auction session is started, **Auction Dashboard**, **Live Auction Room
 
 1. **Draw a Player:** Click **Draw Next Player** to randomly select the next eligible player from the active pool.
 2. **Record Bids:**
-   - Select the bidding team on the right panel.
+   - Select the bidding team in **Auctioneer Controls** (middle panel on wide desktop screens).
+   - Monitor **Franchise Budgets & Rosters** immediately beside **Auctioneer Controls** on wide desktop screens (or stacked below on narrower screens) to check each team's squad count, captain, total purse, spent amount, and remaining purse without scrolling.
    - Use quick-increment buttons or enter a bid amount (must meet base price for opening bids, or `current bid + minimum increment` for subsequent bids, within the team's remaining purse).
-   - Click **Place Bid**.
+   - Click **Record Bid**.
 3. **Settle the Lot:**
    - **Mark Sold:** Confirms the sale to the leading team, deducts the final price from their purse, and adds the player to their squad.
    - **Mark Unsold:** Marks the player unsold and places them in the pool's unsold clearance queue.

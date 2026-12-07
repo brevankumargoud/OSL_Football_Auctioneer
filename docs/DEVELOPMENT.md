@@ -39,7 +39,7 @@
 | Check | Command |
 | :--- | :--- |
 | TypeScript check | `npx tsc --noEmit` |
-| Production build | `npm run build` |
+| Production build | `npm run build` (`tsc && vite build && node scripts/build-api.mjs`) |
 | Preview built bundle | `npm run preview` |
 | Git whitespace/conflict check | `git diff --check` |
 
