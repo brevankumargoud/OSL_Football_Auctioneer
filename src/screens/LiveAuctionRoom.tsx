@@ -267,7 +267,7 @@ export const LiveAuctionRoom: React.FC = () => {
   }
 
   return (
-    <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 pt-20 pb-12 flex flex-col gap-6">
+    <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 pt-20 pb-12 flex flex-col gap-6">
       {/* Active Session Title Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border-subtle/60">
         <div className="flex items-center gap-2.5">
@@ -482,10 +482,10 @@ export const LiveAuctionRoom: React.FC = () => {
         </div>
       )}
 
-      {/* Top Section: Player Focus / Empty State & Highest Bid (Left) + Auctioneer Controls (Right) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* LEFT: Player Focus OR Clean Empty State (Cols 1-7) */}
-        <div className="lg:col-span-7 flex flex-col gap-6">
+      {/* Top Section: Player Focus / Empty State & Highest Bid (Left) + Auctioneer Controls (Middle) + Franchise Budgets & Rosters (Right) */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 xl:gap-6 items-stretch">
+        {/* LEFT: Player Focus OR Clean Empty State (Cols 1-7 on lg, 1-5 on xl) */}
+        <div className="lg:col-span-7 xl:col-span-5 flex flex-col gap-6">
           {currentLot ? (
             /* 2. ACTIVE PLAYER FOCUS CARD */
             <div className="bg-surface-card border-2 border-lime-accent/50 rounded-xl p-6 shadow-md transition-all">
@@ -507,9 +507,9 @@ export const LiveAuctionRoom: React.FC = () => {
                 </div>
               </div>
 
-              <div className="mt-5 flex flex-col sm:flex-row items-center sm:items-stretch gap-6">
+              <div className="mt-5 flex flex-col sm:flex-row items-center sm:items-stretch gap-5">
                 {/* PROMINENT PLAYER IMAGE: Significantly enlarged for clear face, jersey, and visual details */}
-                <div className="w-full sm:w-64 md:w-72 h-80 sm:h-96 rounded-xl bg-surface-dark border-2 border-lime-accent/40 overflow-hidden shrink-0 shadow-2xl relative flex items-center justify-center">
+                <div className="w-full sm:w-56 md:w-64 xl:w-48 2xl:w-60 h-72 sm:h-80 xl:h-72 2xl:h-88 rounded-xl bg-surface-dark border-2 border-lime-accent/40 overflow-hidden shrink-0 shadow-2xl relative flex items-center justify-center">
                   {currentLot.photoUrl && !imgFailed ? (
                     <img
                       alt={currentLot.name}
@@ -545,7 +545,7 @@ export const LiveAuctionRoom: React.FC = () => {
                         </span>
                       )}
                     </div>
-                    <h1 className="font-heading text-3xl sm:text-4xl lg:text-5xl font-extrabold uppercase tracking-tight text-text-warm mt-2 leading-tight">
+                    <h1 className="font-heading text-3xl sm:text-4xl xl:text-3xl 2xl:text-4xl font-extrabold uppercase tracking-tight text-text-warm mt-2 leading-tight">
                       {currentLot.name}
                     </h1>
 
@@ -692,9 +692,9 @@ export const LiveAuctionRoom: React.FC = () => {
           </div>
         </div>
 
-        {/* RIGHT: 4. AUCTIONEER CONTROLS (Cols 8-12) */}
-        <div className="lg:col-span-5 flex flex-col gap-4">
-          <div className="bg-surface-card border border-border-subtle rounded-xl p-6 shadow-sm flex flex-col justify-between h-full">
+        {/* MIDDLE: 4. AUCTIONEER CONTROLS (Cols 8-12 on lg, 6-9 on xl) */}
+        <div className="lg:col-span-5 xl:col-span-4 flex flex-col gap-4">
+          <div className="bg-surface-card border border-border-subtle rounded-xl p-5 2xl:p-6 shadow-sm flex flex-col justify-between h-full">
             <div>
               <div className="flex items-center justify-between pb-3 border-b border-border-subtle">
                 <h2 className="font-heading text-2xl font-bold uppercase text-text-warm tracking-wide flex items-center gap-2">
@@ -830,6 +830,75 @@ export const LiveAuctionRoom: React.FC = () => {
             </div>
           </div>
         </div>
+
+        {/* RIGHT: 5. FRANCHISE BUDGETS & ROSTERS (Full width on lg, Cols 10-12 on xl) */}
+        <div className="lg:col-span-12 xl:col-span-3 flex flex-col">
+          <div className="bg-surface-card border border-border-subtle rounded-xl p-4 sm:p-5 shadow-sm flex flex-col h-full">
+            <div className="flex items-center justify-between pb-3 border-b border-border-subtle mb-3">
+              <h3 className="font-heading text-xl font-bold uppercase tracking-wider text-text-warm flex items-center gap-2">
+                <span className="material-symbols-outlined text-lime-accent text-lg">
+                  account_balance_wallet
+                </span>
+                Franchise Budgets &amp; Rosters
+              </h3>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 xl:grid-cols-1 gap-2.5 flex-1">
+              {state.teams.map((team) => {
+                const isLeading = state.leadingTeam === team.name;
+                return (
+                  <div
+                    key={team.id}
+                    className={`bg-surface-dark rounded-lg p-3 relative hover-card-elevate transition-all duration-150 flex flex-col justify-between ${
+                      isLeading
+                        ? 'border-2 border-lime-accent/80 shadow-[0_0_12px_rgba(199,243,107,0.12)]'
+                        : 'border border-border-subtle hover:border-text-muted/60'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-0.5">
+                        <span
+                          className={`font-heading text-base xl:text-lg font-bold uppercase truncate ${
+                            isLeading ? 'text-lime-accent' : 'text-text-warm'
+                          }`}
+                          title={team.name}
+                        >
+                          {team.name}
+                        </span>
+                        <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface-card border border-border-subtle font-bold text-text-warm shrink-0 whitespace-nowrap">
+                          {team.squadCount} Players
+                        </span>
+                      </div>
+                      <div className="text-xs font-mono text-text-muted mb-2 flex items-center gap-1 truncate">
+                        <span className="text-lime-accent font-semibold">Captain:</span>{' '}
+                        <span className="truncate">{team.captainName}</span>
+                      </div>
+                    </div>
+                    <div className="space-y-1 font-mono text-xs">
+                      <div className="flex justify-between text-text-muted">
+                        <span>Total Purse:</span>
+                        <span className="text-text-warm">
+                          ₹{team.initialPurse.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                      <div className="flex justify-between text-text-muted">
+                        <span>Spent:</span>
+                        <span className="text-amber-accent">
+                          ₹{team.spentPurse.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                      <div className="flex justify-between pt-1 border-t border-border-subtle font-bold text-text-warm">
+                        <span>Remaining:</span>
+                        <span className="text-lime-accent">
+                          ₹{team.remainingPurse.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       </div>
 
       {/* PHASE 3: RECENTLY AUCTIONED PLAYERS SECTION (LATEST 5 FINALIZED BOUTS) */}
@@ -945,70 +1014,6 @@ export const LiveAuctionRoom: React.FC = () => {
             </p>
           </div>
         )}
-      </div>
-
-      {/* 5. TEAM BUDGET STRIP */}
-      <div className="bg-surface-card border border-border-subtle rounded-xl p-5 shadow-sm">
-        <div className="flex items-center justify-between pb-3 border-b border-border-subtle mb-4">
-          <h3 className="font-heading text-xl font-bold uppercase tracking-wider text-text-warm flex items-center gap-2">
-            <span className="material-symbols-outlined text-lime-accent text-lg">
-              account_balance_wallet
-            </span>
-            Franchise Budgets &amp; Rosters
-          </h3>
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
-          {state.teams.map((team) => {
-            const isLeading = state.leadingTeam === team.name;
-            return (
-              <div
-                key={team.id}
-                className={`bg-surface-dark rounded-lg p-3 relative hover-card-elevate transition-all duration-150 ${
-                  isLeading
-                    ? 'border-2 border-lime-accent/80 shadow-[0_0_12px_rgba(199,243,107,0.12)]'
-                    : 'border border-border-subtle hover:border-text-muted/60'
-                }`}
-              >
-                <div className="flex items-center justify-between mb-1">
-                  <span
-                    className={`font-heading text-lg font-bold uppercase truncate ${
-                      isLeading ? 'text-lime-accent' : 'text-text-warm'
-                    }`}
-                  >
-                    {team.name}
-                  </span>
-                  <span className="font-mono text-xs px-2 py-0.5 rounded bg-surface-card border border-border-subtle font-bold text-text-warm">
-                    {team.squadCount} Players
-                  </span>
-                </div>
-                <div className="text-xs font-mono text-text-muted mb-2 flex items-center gap-1">
-                  <span className="text-lime-accent font-semibold">Captain:</span>{' '}
-                  {team.captainName}
-                </div>
-                <div className="space-y-1 font-mono text-xs">
-                  <div className="flex justify-between text-text-muted">
-                    <span>Total Purse:</span>
-                    <span className="text-text-warm">
-                      ₹{team.initialPurse.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                  <div className="flex justify-between text-text-muted">
-                    <span>Spent:</span>
-                    <span className="text-amber-accent">
-                      ₹{team.spentPurse.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                  <div className="flex justify-between pt-1 border-t border-border-subtle font-bold text-text-warm">
-                    <span>Remaining:</span>
-                    <span className="text-lime-accent">
-                      ₹{team.remainingPurse.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
-        </div>
       </div>
 
       {/* Confirmation Modal */}
