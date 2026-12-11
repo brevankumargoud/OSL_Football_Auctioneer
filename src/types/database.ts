@@ -38,6 +38,9 @@ export interface DbAuctionSession {
   active_lot_id: string | null;
   is_live_started: boolean;
   initial_purse_per_team?: number;
+  min_squad_size?: number;
+  min_pool_a_players?: number | null;
+  min_pool_b_players?: number;
   created_at: string;
   updated_at: string;
 }

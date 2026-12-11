@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
+import { calculateReservedPurse, computeTeamSquadCounts } from '../../utils/purseProtection.ts';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -108,6 +109,58 @@ export async function handleUpdatePoolConfigurations(
           error: `Cannot update pool configuration while Lot #${activeLots[0].lot_number} is active on the auction block.`,
         },
       };
+    }
+
+    // If Pool B base price is being updated, verify existing team purses still cover Pool B reserve
+    const poolBCfg = configurations.find((c) => c.poolName === 'Pool B');
+    if (poolBCfg) {
+      const [sessRes, balRes, squadRes] = await Promise.all([
+        client
+          .from('auction_sessions')
+          .select('min_squad_size, min_pool_a_players, min_pool_b_players')
+          .eq('id', sessionId)
+          .single(),
+        client
+          .from('team_purse_balances')
+          .select('team_id, team_name, remaining_purse')
+          .eq('session_id', sessionId),
+        client
+          .from('team_squad_members')
+          .select('team_id, acquisition_type, player:players(pool)')
+          .eq('session_id', sessionId),
+      ]);
+
+      if (sessRes.data && balRes.data && squadRes.data) {
+        const composition = {
+          minSquadSize: Number(sessRes.data.min_squad_size ?? 1),
+          minPoolAPlayers:
+            sessRes.data.min_pool_a_players === null || sessRes.data.min_pool_a_players === undefined
+              ? null
+              : Number(sessRes.data.min_pool_a_players),
+          minPoolBPlayers: Number(sessRes.data.min_pool_b_players ?? 0),
+        };
+
+        const mappedMembers = squadRes.data.map((sm: any) => ({
+          teamId: sm.team_id,
+          isCaptain: sm.acquisition_type === 'captain',
+          isRetained: sm.acquisition_type === 'retained',
+          pool: (sm.player?.pool === 'Pool B' ? 'Pool B' : 'Pool A') as 'Pool A' | 'Pool B',
+        }));
+
+        for (const team of balRes.data) {
+          const counts = computeTeamSquadCounts(team.team_id, mappedMembers);
+          const reserved = calculateReservedPurse(composition, counts, poolBCfg.basePrice);
+          const remaining = Number(team.remaining_purse);
+          if (remaining < reserved) {
+            return {
+              status: 400,
+              body: {
+                error: `Pool B base price ₹${poolBCfg.basePrice.toLocaleString('en-IN')} rejected: Team ${team.team_name} has remaining purse ₹${remaining.toLocaleString('en-IN')}, below required reserve ₹${reserved.toLocaleString('en-IN')}.`,
+              },
+            };
+          }
+        }
+      }
     }
 
     const rows = configurations.map((c) => ({

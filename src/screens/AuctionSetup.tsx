@@ -8,6 +8,7 @@ import { uploadPlayerPhoto, deletePlayerPhoto } from '../lib/storageService';
 import { Modal } from '../components/Modal';
 import { PlayerPhotoField } from '../components/PlayerPhotoField';
 import { sanitizeUserFacingError } from '../utils/errorMessages';
+import { validateSquadCompositionConfig } from '../utils/purseProtection';
 
 function deriveTeamShortCode(teamName: string, fallback: string): string {
   const cleaned = teamName.trim();
@@ -33,10 +34,13 @@ export const AuctionSetup: React.FC = () => {
     retainedPlayers,
     poolConfigs,
     setupInitialPurse,
+    squadComposition,
+    setupSquadComposition,
     createPlayer,
     updatePlayer,
     deletePlayer,
     updatePoolConfigurations,
+    updateSquadComposition,
     createAndStartNewSession,
     emergencyRemoveStagedPlayers,
     updateSessionInitialPurse,
@@ -91,12 +95,31 @@ export const AuctionSetup: React.FC = () => {
   );
   const [isSavingGlobalPurse, setIsSavingGlobalPurse] = useState(false);
 
+  const displayedSquadComposition =
+    activeSession && activeSession.status !== 'completed'
+      ? squadComposition
+      : setupSquadComposition;
+
+  // Squad Composition & Purse Protection state (persisted per active session and/or setup defaults)
+  const [minSquadSizeInput, setMinSquadSizeInput] = useState(
+    String(displayedSquadComposition.minSquadSize)
+  );
+  const [minPoolAInput, setMinPoolAInput] = useState(
+    displayedSquadComposition.minPoolAPlayers === null
+      ? ''
+      : String(displayedSquadComposition.minPoolAPlayers)
+  );
+  const [minPoolBInput, setMinPoolBInput] = useState(
+    String(displayedSquadComposition.minPoolBPlayers)
+  );
+  const [isSavingComposition, setIsSavingComposition] = useState(false);
+
   const showToast = (msg: string) => {
     setSuccessToast(msg);
     setTimeout(() => setSuccessToast(null), 3500);
   };
 
-  // Sync pool price and global purse inputs when DB values hydrate
+  // Sync pool price, global purse, and squad composition inputs when DB values hydrate
   useEffect(() => {
     setPoolAPriceInput(state.poolABasePrice.toLocaleString('en-IN'));
     setPoolBPriceInput(state.poolBBasePrice.toLocaleString('en-IN'));
@@ -105,6 +128,64 @@ export const AuctionSetup: React.FC = () => {
   useEffect(() => {
     setGlobalPurseInput(setupInitialPurse.toLocaleString('en-IN'));
   }, [setupInitialPurse]);
+
+  useEffect(() => {
+    setMinSquadSizeInput(String(displayedSquadComposition.minSquadSize));
+    setMinPoolAInput(
+      displayedSquadComposition.minPoolAPlayers === null
+        ? ''
+        : String(displayedSquadComposition.minPoolAPlayers)
+    );
+    setMinPoolBInput(String(displayedSquadComposition.minPoolBPlayers));
+  }, [
+    displayedSquadComposition.minSquadSize,
+    displayedSquadComposition.minPoolAPlayers,
+    displayedSquadComposition.minPoolBPlayers,
+  ]);
+
+  const handleSaveSquadComposition = async () => {
+    const trimmedSquad = minSquadSizeInput.trim();
+    const trimmedPoolA = minPoolAInput.trim();
+    const trimmedPoolB = minPoolBInput.trim();
+
+    if (!/^\d+$/.test(trimmedSquad)) {
+      setSetupError('Minimum Squad Size must be a positive whole number.');
+      return;
+    }
+    if (trimmedPoolA !== '' && !/^\d+$/.test(trimmedPoolA)) {
+      setSetupError('Minimum Players from Pool A must be a non-negative whole number or left empty.');
+      return;
+    }
+    if (!/^\d+$/.test(trimmedPoolB)) {
+      setSetupError('Minimum Players from Pool B must be a non-negative whole number.');
+      return;
+    }
+
+    const parsedConfig = {
+      minSquadSize: Number(trimmedSquad),
+      minPoolAPlayers: trimmedPoolA === '' ? null : Number(trimmedPoolA),
+      minPoolBPlayers: Number(trimmedPoolB),
+    };
+
+    const validation = validateSquadCompositionConfig(parsedConfig);
+    if (!validation.valid) {
+      setSetupError(validation.error || 'Invalid squad composition configuration.');
+      return;
+    }
+
+    setIsSavingComposition(true);
+    setSetupError(null);
+    try {
+      await updateSquadComposition(parsedConfig);
+      showToast('Squad Composition & Purse Protection settings saved to session!');
+    } catch (err: any) {
+      setSetupError(
+        sanitizeUserFacingError(err, 'Failed to save squad composition configuration.')
+      );
+    } finally {
+      setIsSavingComposition(false);
+    }
+  };
 
   const handleSaveGlobalPurse = async () => {
     const numeric = Number(globalPurseInput.replace(/,/g, '').trim());
@@ -498,16 +579,13 @@ export const AuctionSetup: React.FC = () => {
 
   return (
     <main className="w-full pt-20 pb-16 flex-1 bg-[#101418]">
-      {/* Toast Feedback Notification */}
       {successToast && (
         <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-xl font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
           <span className="material-symbols-outlined text-lg">check_circle</span>
           <span>{successToast}</span>
         </div>
       )}
-
       <div className="w-full max-w-7xl mx-auto px-4 md:px-6 flex flex-col gap-8">
-        {/* Error Feedback Banner */}
         {setupError && (
           <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -797,6 +875,145 @@ export const AuctionSetup: React.FC = () => {
                     onChange={(e) => setPoolBPriceInput(e.target.value)}
                   />
                 </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* SECTION B2: SQUAD COMPOSITION & PURSE PROTECTION */}
+        <section className="flex flex-col gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#C7F36B]"></span>
+              <h2 className="font-display text-2xl font-bold uppercase tracking-tight text-[#F4F5F0]">
+                Squad Composition &amp; Purse Protection
+              </h2>
+              <span className="font-mono text-xs text-[#8E98A5] bg-[#181E24] px-2 py-0.5 rounded border border-[#242B33]">
+                {activeSession && activeSession.status !== 'completed'
+                  ? 'Active Session & Next Start'
+                  : 'Next Auction Setup'}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isSavingComposition}
+              onClick={handleSaveSquadComposition}
+              className="px-4 py-1.5 rounded bg-[#C7F36B] hover:bg-[#b8e75b] disabled:opacity-50 text-[#132200] text-xs font-mono font-bold uppercase flex items-center gap-1.5 transition-colors self-start sm:self-auto"
+            >
+              <span className="material-symbols-outlined text-[16px]">shield</span>
+              <span>{isSavingComposition ? 'Saving...' : 'Save Squad Rules'}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Minimum Squad Size */}
+            <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs font-bold text-[#C7F36B] bg-[#101418] px-2 py-0.5 rounded border border-[#343D48]">
+                    REQUIRED // &gt; 0
+                  </span>
+                  <span className="font-mono text-xs text-[#8E98A5]">Total Roster</span>
+                </div>
+                <h3 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mt-2">
+                  Minimum Squad Size
+                </h3>
+                <p className="text-xs font-mono text-[#8E98A5] mt-1">
+                  Includes captain, retained players, and auction-purchased players.
+                </p>
+              </div>
+              <div className="bg-[#181E24] p-3 rounded border border-[#343D48] flex items-center justify-between gap-4">
+                <label
+                  className="font-mono text-[11px] text-[#8E98A5] uppercase"
+                  htmlFor="min-squad-size"
+                >
+                  Players Per Team
+                </label>
+                <input
+                  id="min-squad-size"
+                  type="number"
+                  min={1}
+                  step={1}
+                  disabled={isSavingComposition}
+                  value={minSquadSizeInput}
+                  onChange={(e) => setMinSquadSizeInput(e.target.value)}
+                  className="w-24 bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] focus:border-[#C7F36B] font-mono text-base font-bold text-[#F4F5F0] text-right focus:outline-none disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            {/* Minimum Players from Pool A (Optional) */}
+            <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs font-bold text-[#F4F5F0] bg-[#101418] px-2 py-0.5 rounded border border-[#343D48]">
+                    OPTIONAL // NULLABLE
+                  </span>
+                  <span className="font-mono text-xs text-[#8E98A5]">
+                    {minPoolAInput.trim() === '' ? 'Disabled' : 'Active'}
+                  </span>
+                </div>
+                <h3 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mt-2">
+                  Minimum Players from Pool A
+                </h3>
+                <p className="text-xs font-mono text-[#8E98A5] mt-1">
+                  Leave empty to disable Pool A minimum requirement completely.
+                </p>
+              </div>
+              <div className="bg-[#181E24] p-3 rounded border border-[#343D48] flex items-center justify-between gap-4">
+                <label
+                  className="font-mono text-[11px] text-[#8E98A5] uppercase"
+                  htmlFor="min-pool-a-players"
+                >
+                  Pool A Minimum
+                </label>
+                <input
+                  id="min-pool-a-players"
+                  type="number"
+                  min={0}
+                  step={1}
+                  placeholder="Optional"
+                  disabled={isSavingComposition}
+                  value={minPoolAInput}
+                  onChange={(e) => setMinPoolAInput(e.target.value)}
+                  className="w-24 bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] focus:border-[#C7F36B] font-mono text-base font-bold text-[#F4F5F0] placeholder-[#525D6A] text-right focus:outline-none disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            {/* Minimum Players from Pool B */}
+            <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs font-bold text-[#C7F36B] bg-[#101418] px-2 py-0.5 rounded border border-[#343D48]">
+                    REQUIRED // &gt;= 0
+                  </span>
+                  <span className="font-mono text-xs text-[#8E98A5]">Purse Reserve</span>
+                </div>
+                <h3 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mt-2">
+                  Minimum Players from Pool B
+                </h3>
+                <p className="text-xs font-mono text-[#8E98A5] mt-1">
+                  Minimum Pool B auction acquisitions protected at Pool B base price.
+                </p>
+              </div>
+              <div className="bg-[#181E24] p-3 rounded border border-[#343D48] flex items-center justify-between gap-4">
+                <label
+                  className="font-mono text-[11px] text-[#8E98A5] uppercase"
+                  htmlFor="min-pool-b-players"
+                >
+                  Pool B Minimum
+                </label>
+                <input
+                  id="min-pool-b-players"
+                  type="number"
+                  min={0}
+                  step={1}
+                  disabled={isSavingComposition}
+                  value={minPoolBInput}
+                  onChange={(e) => setMinPoolBInput(e.target.value)}
+                  className="w-24 bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] focus:border-[#C7F36B] font-mono text-base font-bold text-[#F4F5F0] text-right focus:outline-none disabled:opacity-60"
+                />
               </div>
             </div>
           </div>

@@ -9,6 +9,8 @@ import {
   handleTransitionStage,
   handleGetSetupSettings,
   handleUpdateSetupSettings,
+  handleUpdateSquadComposition,
+  handleUpdateSetupSquadComposition,
   handleCreateAndStartNewSession,
   handleResetEntireAuctionData,
 } from './routes/sessionRoutes.ts';
@@ -27,6 +29,7 @@ import {
   handleMarkLotSold,
   handleMarkLotUnsold,
   handleRecordBid,
+  handleUndoLastBid,
 } from './routes/lotRoutes.ts';
 import {
   handleGetPlayers,
@@ -40,7 +43,7 @@ import {
   handleUpdatePoolConfigurations,
 } from './routes/poolRoutes.ts';
 
-function parseBody(req: IncomingMessage): Promise<any> {
+function parseBody(req: IncomingMessage, maxBytes: number = 1e6): Promise<any> {
   const preParsed = (req as IncomingMessage & { body?: unknown }).body;
   if (req.readableEnded && preParsed !== undefined) {
     if (typeof preParsed === 'string') {
@@ -58,8 +61,8 @@ function parseBody(req: IncomingMessage): Promise<any> {
     let body = '';
     req.on('data', (chunk) => {
       body += chunk.toString();
-      // Safeguard against payload flooding (> 1MB)
-      if (body.length > 1e6) {
+      // Safeguard against payload flooding
+      if (body.length > maxBytes) {
         req.destroy();
         reject(new Error('Payload too large'));
       }
@@ -280,6 +283,15 @@ export async function handleApiRequest(
       return;
     }
 
+    // 11b. Undo Last Bid route: POST /api/lots/:id/undo-bid (Admin Protected)
+    const undoBidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/undo-bid$/);
+    if (undoBidLotMatch && method === 'POST') {
+      const lotId = undoBidLotMatch[1];
+      const result = await handleUndoLastBid(lotId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
     // 12. Team Update route: PATCH /api/teams/:id
     const patchTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)$/);
     if (patchTeamMatch && method === 'PATCH') {
@@ -468,6 +480,26 @@ export async function handleApiRequest(
       return;
     }
 
+    const squadCompositionMatch = pathname.match(
+      /^\/api\/sessions\/([0-9a-fA-F-]+)\/squad-composition$/
+    );
+    if (squadCompositionMatch && method === 'PATCH') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUpdateSquadComposition(
+        squadCompositionMatch[1],
+        body,
+        authHeader
+      );
+      reply(result.status, result.body);
+      return;
+    }
+
     if (pathname === '/api/setup/settings' && method === 'GET') {
       const result = await handleGetSetupSettings();
       reply(result.status, result.body);
@@ -483,6 +515,19 @@ export async function handleApiRequest(
         return;
       }
       const result = await handleUpdateSetupSettings(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/setup/squad-composition' && method === 'PATCH') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUpdateSetupSquadComposition(body, authHeader);
       reply(result.status, result.body);
       return;
     }

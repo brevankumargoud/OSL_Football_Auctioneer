@@ -16,6 +16,7 @@ import { auctionService, ActiveLotDetails } from '../lib/auctionService';
 import { deletePlayerPhoto } from '../lib/storageService';
 import { isSupabaseConfigured } from '../lib/supabaseClient';
 import { DbAuctionSession, DbPoolConfiguration, SessionStage } from '../types/database';
+import type { SquadCompositionConfig } from '../utils/purseProtection';
 
 function mapStageToActivePool(stage?: SessionStage | null): ActiveAuctionPool {
   if (stage === 'pool_a_unsold') return 'Pool A Unsold';
@@ -142,6 +143,10 @@ interface AuctionContextType {
   markLotSold: (lotId: string, winningTeamId: string, finalPrice: number) => Promise<any>;
   markLotUnsold: (lotId: string) => Promise<any>;
   recordBid: (lotId: string, teamId: string, amount: number) => Promise<any>;
+  undoLastBid: (lotId: string) => Promise<any>;
+  squadComposition: SquadCompositionConfig;
+  setupSquadComposition: SquadCompositionConfig;
+  updateSquadComposition: (payload: SquadCompositionConfig) => Promise<void>;
   createPlayer: (payload: {
     name: string;
     role: PlayerRole;
@@ -209,6 +214,11 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
   const [error, setError] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<DbAuctionSession | null>(null);
   const [setupInitialPurse, setSetupInitialPurse] = useState<number>(100000);
+  const [setupSquadComposition, setSetupSquadComposition] = useState<SquadCompositionConfig>({
+    minSquadSize: 1,
+    minPoolAPlayers: null,
+    minPoolBPlayers: 0,
+  });
   const [poolAUnsoldQueue, setPoolAUnsoldQueue] = useState<string[]>([]);
   const [poolBUnsoldQueue, setPoolBUnsoldQueue] = useState<string[]>([]);
   const [stagingPlayers, setStagingPlayers] = useState<Player[]>([]);
@@ -284,13 +294,26 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
             }),
             auctionService.getLotHistory(session.id),
             auctionService.getPoolConfigurations(session.id),
-            auctionService.getSetupSettings().catch(() => ({ initialPursePerTeam: 100000 })),
+            auctionService.getSetupSettings().catch(() => ({
+              initialPursePerTeam: 100000,
+              minSquadSize: 1,
+              minPoolAPlayers: null,
+              minPoolBPlayers: 0,
+            })),
           ]);
 
         if (currentRequestId !== requestIdRef.current) return;
 
         setStagingPlayers(stagedPlayers);
         setSetupInitialPurse(Number(setupSettings.initialPursePerTeam || 100000));
+        setSetupSquadComposition({
+          minSquadSize: Number(setupSettings.minSquadSize ?? 1),
+          minPoolAPlayers:
+            setupSettings.minPoolAPlayers === null || setupSettings.minPoolAPlayers === undefined
+              ? null
+              : Number(setupSettings.minPoolAPlayers),
+          minPoolBPlayers: Number(setupSettings.minPoolBPlayers ?? 0),
+        });
         setPoolAUnsoldQueue(lotHistoryRes.poolAUnsoldQueue);
         setPoolBUnsoldQueue(lotHistoryRes.poolBUnsoldQueue);
 
@@ -393,6 +416,15 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
   const recordBid = useCallback(
     async (lotId: string, teamId: string, amount: number) => {
       const res = await auctionService.recordBid(lotId, teamId, amount);
+      await refreshActiveLot();
+      return res;
+    },
+    [refreshActiveLot]
+  );
+
+  const undoLastBid = useCallback(
+    async (lotId: string) => {
+      const res = await auctionService.undoLastBid(lotId);
       await refreshActiveLot();
       return res;
     },
@@ -506,6 +538,39 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
       setSetupInitialPurse(Number(updated.initialPursePerTeam));
     },
     []
+  );
+
+  const squadComposition: SquadCompositionConfig = {
+    minSquadSize: Number(activeSession?.min_squad_size ?? 1),
+    minPoolAPlayers:
+      activeSession?.min_pool_a_players === null ||
+      activeSession?.min_pool_a_players === undefined
+        ? null
+        : Number(activeSession.min_pool_a_players),
+    minPoolBPlayers: Number(activeSession?.min_pool_b_players ?? 0),
+  };
+
+  const updateSquadComposition = useCallback(
+    async (payload: SquadCompositionConfig) => {
+      const targetSession =
+        activeSession && activeSession.status !== 'completed' ? activeSession : null;
+
+      if (targetSession) {
+        const updatedSession = await auctionService.updateSquadComposition(
+          targetSession.id,
+          payload
+        );
+        if (updatedSession) {
+          setActiveSession(updatedSession);
+        }
+        setSetupSquadComposition(payload);
+        await loadDatabaseData(true);
+      } else {
+        const saved = await auctionService.updateSetupSquadComposition(payload);
+        setSetupSquadComposition(saved);
+      }
+    },
+    [activeSession, loadDatabaseData]
   );
 
   const addRetainedPlayer = useCallback(
@@ -635,6 +700,10 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
         markLotSold,
         markLotUnsold,
         recordBid,
+        undoLastBid,
+        squadComposition,
+        setupSquadComposition,
+        updateSquadComposition,
         createPlayer,
         updatePlayer,
         deletePlayer,

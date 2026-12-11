@@ -6,6 +6,11 @@ import { resolvePlayerPhotoUrl } from '../lib/storageService';
 import { Modal } from '../components/Modal';
 import { PlayerDossierModal } from '../components/PlayerDossierModal';
 import { AuctionHistoryItem } from '../types';
+import {
+  calculateReservedPurse,
+  computeTeamSquadCounts,
+  evaluateBidEligibility,
+} from '../utils/purseProtection';
 
 export const LiveAuctionRoom: React.FC = () => {
   const {
@@ -17,6 +22,8 @@ export const LiveAuctionRoom: React.FC = () => {
     markLotSold,
     markLotUnsold,
     recordBid,
+    undoLastBid,
+    squadComposition,
     transitionStage,
     stopSession,
     poolAUnsoldQueue,
@@ -25,6 +32,8 @@ export const LiveAuctionRoom: React.FC = () => {
 
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [isSettling, setIsSettling] = useState<boolean>(false);
+  const [isSubmittingBid, setIsSubmittingBid] = useState<boolean>(false);
+  const [isUndoingBid, setIsUndoingBid] = useState<boolean>(false);
   const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
   const [isStoppingSession, setIsStoppingSession] = useState<boolean>(false);
   const [showStopSessionModal, setShowStopSessionModal] = useState<boolean>(false);
@@ -89,26 +98,70 @@ export const LiveAuctionRoom: React.FC = () => {
     }
   }, [currentLot?.id, activeLot?.leadingTeamId, activeLot?.basePrice, state.currentBid]);
 
-  // Quick increment handler
-  const handleAddIncrement = (val: number) => {
-    const numeric = parseInt(bidInputValue.replace(/,/g, ''), 10) || state.currentBid;
-    const newVal = numeric + val;
-    setBidInputValue(newVal.toLocaleString('en-IN'));
-  };
-
-  // Authoritative database bid recording handler
-  const handleRecordBid = async () => {
-    if (!currentLot || !activeLot) return;
+  // Authoritative database bid recording handler (used by both quick +500/+1000 and manual input)
+  const submitTeamBid = async (teamId: string, teamName: string, amount: number) => {
+    if (!currentLot || !activeLot || isSubmittingBid || isUndoingBid || isSettling) return;
     setActionError(null);
-    const numeric = parseInt(bidInputValue.replace(/,/g, ''), 10);
-    if (isNaN(numeric) || numeric <= 0) {
+
+    if (!Number.isFinite(amount) || amount <= 0) {
       setActionError('Please enter a valid positive bid amount.');
       return;
     }
-    if (activeLot.leadingTeamId && numeric <= state.currentBid) {
+
+    if (!activeLot.leadingTeamId && amount < activeLot.basePrice) {
+      setActionError(
+        `Opening bid must be at least the base price (₹${activeLot.basePrice.toLocaleString('en-IN')}).`
+      );
+      return;
+    }
+
+    if (activeLot.leadingTeamId && amount <= state.currentBid) {
       setActionError(
         `Bid amount must be greater than current bid (₹${state.currentBid.toLocaleString('en-IN')}).`
       );
+      return;
+    }
+
+    const teamObj = state.teams.find((t) => t.id === teamId);
+    if (!teamObj) {
+      setActionError(`Could not find matching franchise for "${teamName}".`);
+      return;
+    }
+
+    const counts = computeTeamSquadCounts(teamObj.id, state.squadPlayers);
+    const eligibility = evaluateBidEligibility({
+      remainingPurse: teamObj.remainingPurse,
+      proposedBid: amount,
+      playerPool: currentLot.pool,
+      config: squadComposition,
+      counts,
+      poolBBasePrice: state.poolBBasePrice,
+    });
+
+    if (!eligibility.isEligible) {
+      setActionError(eligibility.reason || `${teamObj.name} is not financially eligible for this bid.`);
+      return;
+    }
+
+    setIsSubmittingBid(true);
+    try {
+      dispatch({ type: 'SELECT_BIDDING_TEAM', payload: teamObj.name });
+      await recordBid(activeLot.id, teamObj.id, amount);
+      showFeedback(`Bid recorded: ₹${amount.toLocaleString('en-IN')} by ${teamObj.name}`);
+    } catch (err: any) {
+      console.error('Failed to record bid to database:', err);
+      setActionError(err.message || 'Failed to record bid to database.');
+    } finally {
+      setIsSubmittingBid(false);
+    }
+  };
+
+  const handleManualBidSubmit = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!currentLot || !activeLot) return;
+    const numeric = parseInt(bidInputValue.replace(/,/g, ''), 10);
+    if (isNaN(numeric) || numeric <= 0) {
+      setActionError('Please enter a valid positive bid amount.');
       return;
     }
 
@@ -120,13 +173,28 @@ export const LiveAuctionRoom: React.FC = () => {
       return;
     }
 
+    await submitTeamBid(targetTeam.id, targetTeam.name, numeric);
+  };
+
+  const handleUndoLastBid = async () => {
+    if (!currentLot || !activeLot || state.currentLotBids.length === 0 || isUndoingBid || isSubmittingBid || isSettling) {
+      return;
+    }
+    setActionError(null);
+    setIsUndoingBid(true);
     try {
-      await recordBid(activeLot.id, targetTeam.id, numeric);
-      setBidInputValue((numeric + (numeric >= 20000 ? 5000 : 2500)).toLocaleString('en-IN'));
-      showFeedback(`Bid recorded: ₹${numeric.toLocaleString('en-IN')} by ${targetTeam.name}`);
+      const res = await undoLastBid(activeLot.id);
+      const undoneAmt = Number(res?.result?.undone_amount ?? 0);
+      showFeedback(
+        undoneAmt > 0
+          ? `Reversed last bid (₹${undoneAmt.toLocaleString('en-IN')}).`
+          : 'Last bid reversed.'
+      );
     } catch (err: any) {
-      console.error('Failed to record bid to database:', err);
-      setActionError(err.message || 'Failed to record bid to database.');
+      console.error('Failed to undo last bid:', err);
+      setActionError(err.message || 'Failed to undo last bid.');
+    } finally {
+      setIsUndoingBid(false);
     }
   };
 
@@ -292,15 +360,12 @@ export const LiveAuctionRoom: React.FC = () => {
           )}
         </div>
       </div>
-      {/* Toast Feedback Notification */}
       {feedbackMessage && (
         <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-lg font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
           <span className="material-symbols-outlined text-lg">check_circle</span>
           <span>{feedbackMessage}</span>
         </div>
       )}
-
-      {/* Action Error Notification */}
       {actionError && (
         <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
           <div className="flex items-center gap-2">
@@ -317,7 +382,6 @@ export const LiveAuctionRoom: React.FC = () => {
           </button>
         </div>
       )}
-
       {/* POOL PROGRESSION / TRANSITION BANNERS */}
       {isPoolAComplete && !isAuctionFinished && (
         <div className="bg-surface-card border-2 border-accent-lime/60 rounded-xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg bg-gradient-to-r from-surface-card to-[#1d261e]">
@@ -482,10 +546,10 @@ export const LiveAuctionRoom: React.FC = () => {
         </div>
       )}
 
-      {/* Top Section: Player Focus / Empty State & Highest Bid (Left) + Auctioneer Controls (Middle) + Franchise Budgets & Rosters (Right) */}
+      {/* Top Section: Player Focus / Empty State & Highest Bid (Left) + Auctioneer Controls (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 xl:gap-6 items-stretch">
-        {/* LEFT: Player Focus OR Clean Empty State (Cols 1-7 on lg, 1-5 on xl) */}
-        <div className="lg:col-span-7 xl:col-span-5 flex flex-col gap-6">
+        {/* LEFT: Player Focus OR Clean Empty State */}
+        <div className="lg:col-span-7 xl:col-span-6 flex flex-col gap-6">
           {currentLot ? (
             /* 2. ACTIVE PLAYER FOCUS CARD */
             <div className="bg-surface-card border-2 border-lime-accent/50 rounded-xl p-6 shadow-md transition-all">
@@ -627,14 +691,12 @@ export const LiveAuctionRoom: React.FC = () => {
                   : `Previous lot settled. Draw a random player from ${state.activePool} to commence bidding.`}
               </p>
 
-              {/* Error feedback banner */}
               {drawError && (
                 <div className="mb-4 px-4 py-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 font-mono text-xs flex items-center gap-2.5 max-w-md text-left">
                   <span className="material-symbols-outlined text-base text-red-400 shrink-0">error</span>
                   <span>{drawError}</span>
                 </div>
               )}
-
               {/* DRAW NEXT PLAYER BUTTON */}
               <button
                 type="button"
@@ -692,8 +754,8 @@ export const LiveAuctionRoom: React.FC = () => {
           </div>
         </div>
 
-        {/* MIDDLE: 4. AUCTIONEER CONTROLS (Cols 8-12 on lg, 6-9 on xl) */}
-        <div className="lg:col-span-5 xl:col-span-4 flex flex-col gap-4">
+        {/* RIGHT: 4. AUCTIONEER CONTROLS */}
+        <div className="lg:col-span-5 xl:col-span-6 flex flex-col gap-4">
           <div className="bg-surface-card border border-border-subtle rounded-xl p-5 2xl:p-6 shadow-sm flex flex-col justify-between h-full">
             <div>
               <div className="flex items-center justify-between pb-3 border-b border-border-subtle">
@@ -706,107 +768,277 @@ export const LiveAuctionRoom: React.FC = () => {
                 </span>
               </div>
 
-              {/* 4a. 5-Team Selector */}
+              {/* 4a. 5-Team Selector with Inline +₹500 / +₹1,000 Bid Buttons & Purse Protection */}
               <div className="mt-4">
                 <label className="block font-mono text-xs uppercase font-semibold text-text-muted mb-2">
-                  Select Bidding Team:
+                  Select Bidding Team &amp; Quick Bid:
                 </label>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-2">
+                <div className="grid grid-cols-1 gap-2.5">
                   {state.teams.map((team) => {
                     const isSelected = state.selectedBiddingTeam === team.name;
+                    const isLeading = state.leadingTeam === team.name;
+                    const counts = computeTeamSquadCounts(team.id, state.squadPlayers);
+                    const currentReserve = calculateReservedPurse(
+                      squadComposition,
+                      counts,
+                      state.poolBBasePrice
+                    );
+
+                    const bid500Amount = currentLot ? state.currentBid + 500 : 0;
+                    const bid1000Amount = currentLot ? state.currentBid + 1000 : 0;
+
+                    const elig500 = currentLot
+                      ? evaluateBidEligibility({
+                          remainingPurse: team.remainingPurse,
+                          proposedBid: bid500Amount,
+                          playerPool: currentLot.pool,
+                          config: squadComposition,
+                          counts,
+                          poolBBasePrice: state.poolBBasePrice,
+                        })
+                      : null;
+
+                    const elig1000 = currentLot
+                      ? evaluateBidEligibility({
+                          remainingPurse: team.remainingPurse,
+                          proposedBid: bid1000Amount,
+                          playerPool: currentLot.pool,
+                          config: squadComposition,
+                          counts,
+                          poolBBasePrice: state.poolBBasePrice,
+                        })
+                      : null;
+
+                    const disable500 =
+                      !currentLot ||
+                      isSubmittingBid ||
+                      isUndoingBid ||
+                      isSessionPausedOrDone ||
+                      !elig500?.isEligible;
+
+                    const disable1000 =
+                      !currentLot ||
+                      isSubmittingBid ||
+                      isUndoingBid ||
+                      isSessionPausedOrDone ||
+                      !elig1000?.isEligible;
+
+                    const ineligibilityExplanation =
+                      currentLot && elig500 && !elig500.isEligible
+                        ? elig500.reason
+                        : currentLot && elig1000 && !elig1000.isEligible
+                        ? `+₹1,000 unavailable: ${elig1000.reason}`
+                        : null;
+
                     return (
-                      <button
+                      <div
                         key={team.id}
-                        type="button"
+                        role="button"
+                        tabIndex={0}
                         onClick={() =>
                           dispatch({ type: 'SELECT_BIDDING_TEAM', payload: team.name })
                         }
-                        className={`team-opt w-full text-left p-2.5 rounded bg-surface-dark flex items-center justify-between transition-colors ${
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            dispatch({ type: 'SELECT_BIDDING_TEAM', payload: team.name });
+                          }
+                        }}
+                        className={`team-opt w-full text-left p-3 rounded-lg bg-surface-dark flex flex-col gap-2 transition-colors cursor-pointer ${
                           isSelected
                             ? 'border-2 border-lime-accent'
+                            : isLeading
+                            ? 'border border-lime-accent/60'
                             : 'border border-border-subtle hover:border-lime-accent/50'
-                        }`}
+                        } ${currentLot && elig500 && !elig500.isEligible ? 'opacity-80' : ''}`}
                       >
-                        <div className="flex flex-col">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`font-heading text-lg font-bold uppercase ${
-                                isSelected ? 'text-lime-accent' : 'text-text-warm'
-                              }`}
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-col min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span
+                                className={`font-heading text-lg font-bold uppercase ${
+                                  isSelected ? 'text-lime-accent' : 'text-text-warm'
+                                }`}
+                              >
+                                {team.name}
+                              </span>
+                              <span className="text-[11px] font-mono font-bold text-text-warm bg-surface-card px-1.5 py-0.5 rounded border border-border-subtle">
+                                {team.captainName} (C)
+                              </span>
+                              {isLeading && (
+                                <span className="text-[10px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-lime-accent/20 text-lime-accent border border-lime-accent/40">
+                                  Leading
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-3 mt-1 font-mono text-[11px] text-text-muted">
+                              <span>
+                                Purse:{' '}
+                                <strong className="text-lime-accent">
+                                  ₹{team.remainingPurse.toLocaleString('en-IN')}
+                                </strong>
+                              </span>
+                              <span>
+                                Squad: <strong className="text-text-warm">{team.squadCount}</strong>
+                              </span>
+                              {currentReserve > 0 && (
+                                <span>
+                                  Reserve:{' '}
+                                  <strong className="text-amber-accent">
+                                    ₹{currentReserve.toLocaleString('en-IN')}
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div
+                            className="flex items-center gap-2 shrink-0"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              disabled={disable500}
+                              title={
+                                elig500 && !elig500.isEligible
+                                  ? elig500.reason || 'Financially ineligible'
+                                  : `Place ₹${bid500Amount.toLocaleString('en-IN')} bid for ${team.name}`
+                              }
+                              onClick={() => submitTeamBid(team.id, team.name, bid500Amount)}
+                              className="px-3 py-1.5 rounded bg-lime-accent hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-xs font-bold transition-colors border border-transparent disabled:border-border-subtle"
                             >
-                              {team.name}
-                            </span>
-                            <span className="text-xs font-mono font-bold text-text-warm bg-surface-card px-1.5 py-0.5 rounded border border-border-subtle">
-                              {team.captainName} (C)
-                            </span>
+                              +₹500
+                            </button>
+                            <button
+                              type="button"
+                              disabled={disable1000}
+                              title={
+                                elig1000 && !elig1000.isEligible
+                                  ? elig1000.reason || 'Financially ineligible'
+                                  : `Place ₹${bid1000Amount.toLocaleString('en-IN')} bid for ${team.name}`
+                              }
+                              onClick={() => submitTeamBid(team.id, team.name, bid1000Amount)}
+                              className="px-3 py-1.5 rounded bg-lime-accent/90 hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-xs font-bold transition-colors border border-transparent disabled:border-border-subtle"
+                            >
+                              +₹1,000
+                            </button>
                           </div>
                         </div>
-                        {isSelected && (
-                          <span className="text-xs font-mono font-semibold px-2 py-0.5 rounded status-tag bg-lime-accent text-surface">
-                            Selected
-                          </span>
+
+                        {ineligibilityExplanation && (
+                          <div className="text-[11px] font-mono text-amber-accent flex items-center gap-1.5 pt-1 border-t border-border-subtle/50">
+                            <span className="material-symbols-outlined text-[14px] shrink-0">
+                              shield
+                            </span>
+                            <span>{ineligibilityExplanation}</span>
+                          </div>
                         )}
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
               </div>
 
-              {/* 4b. Numeric Bid Input & Quick Increments */}
-              <div className="mt-4">
-                <label className="block font-mono text-xs uppercase font-semibold text-text-muted mb-2">
-                  New Bid Amount (₹):
-                </label>
-                <div className="relative">
-                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-mono text-lg text-text-muted">
-                    ₹
-                  </span>
-                  <input
-                    disabled={!currentLot}
-                    className="w-full bg-surface-input border border-border-subtle rounded-lg py-2.5 pl-8 pr-4 font-mono text-xl font-bold text-text-warm focus:outline-none focus:border-lime-accent disabled:opacity-40"
-                    value={bidInputValue}
-                    onChange={(e) => setBidInputValue(e.target.value)}
-                    type="text"
-                  />
-                </div>
-                {/* Quick Add Buttons */}
-                <div className="grid grid-cols-4 gap-2 mt-2">
-                  {[500, 1000, 2500, 5000].map((inc) => (
-                    <button
-                      key={inc}
-                      disabled={!currentLot}
-                      type="button"
-                      onClick={() => handleAddIncrement(inc)}
-                      className="py-2 bg-surface-dark hover:bg-[#20272e] disabled:opacity-40 disabled:cursor-not-allowed border border-border-subtle rounded font-mono text-xs font-bold text-text-warm transition-colors"
-                    >
-                      +₹{inc.toLocaleString('en-IN')}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              {/* 4b. Manual Bid Amount Input */}
+              {(() => {
+                const selectedTeam = state.teams.find(
+                  (t) => t.name === state.selectedBiddingTeam || t.id === state.selectedBiddingTeam
+                );
+                const parsedManual = parseInt(bidInputValue.replace(/,/g, ''), 10);
+                const manualEligibility =
+                  currentLot && selectedTeam && !isNaN(parsedManual) && parsedManual > 0
+                    ? evaluateBidEligibility({
+                        remainingPurse: selectedTeam.remainingPurse,
+                        proposedBid: parsedManual,
+                        playerPool: currentLot.pool,
+                        config: squadComposition,
+                        counts: computeTeamSquadCounts(selectedTeam.id, state.squadPlayers),
+                        poolBBasePrice: state.poolBBasePrice,
+                      })
+                    : null;
+                const manualDisabled =
+                  !currentLot ||
+                  isSubmittingBid ||
+                  isUndoingBid ||
+                  isSessionPausedOrDone ||
+                  !selectedTeam ||
+                  isNaN(parsedManual) ||
+                  parsedManual <= 0 ||
+                  (manualEligibility ? !manualEligibility.isEligible : false);
 
-              {/* 4c. Primary Action: Record Bid */}
-              <div className="mt-5">
-                <button
-                  type="button"
-                  disabled={!currentLot}
-                  onClick={handleRecordBid}
-                  className="w-full py-3.5 bg-lime-accent hover:bg-lime-dim disabled:opacity-40 disabled:cursor-not-allowed text-surface font-heading text-2xl font-black uppercase tracking-wider rounded-lg transition-transform active:scale-[0.99] flex items-center justify-center gap-2 shadow"
-                >
-                  <span className="material-symbols-outlined text-2xl">check</span>
-                  <span>Record Bid</span>
-                </button>
-              </div>
+                return (
+                  <form onSubmit={handleManualBidSubmit} className="mt-4">
+                    <label
+                      htmlFor="manual-bid-input"
+                      className="block font-mono text-xs uppercase font-semibold text-text-muted mb-2"
+                    >
+                      Manual Bid Amount (₹){selectedTeam ? ` — ${selectedTeam.name}` : ''}:
+                    </label>
+                    <div className="flex items-stretch gap-2">
+                      <div className="relative flex-1">
+                        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-mono text-lg text-text-muted">
+                          ₹
+                        </span>
+                        <input
+                          id="manual-bid-input"
+                          disabled={!currentLot || isSubmittingBid || isSessionPausedOrDone}
+                          className="w-full bg-surface-input border border-border-subtle rounded-lg py-2.5 pl-8 pr-4 font-mono text-xl font-bold text-text-warm focus:outline-none focus:border-lime-accent disabled:opacity-40"
+                          value={bidInputValue}
+                          onChange={(e) => setBidInputValue(e.target.value)}
+                          type="text"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={manualDisabled}
+                        className="px-4 py-2.5 bg-surface-dark hover:bg-[#20272e] disabled:opacity-40 disabled:cursor-not-allowed border border-lime-accent/50 text-lime-accent font-heading text-lg font-bold uppercase tracking-wider rounded-lg transition-colors shrink-0"
+                      >
+                        Place Bid
+                      </button>
+                    </div>
+                    {manualEligibility && !manualEligibility.isEligible && (
+                      <p className="mt-1.5 text-[11px] font-mono text-amber-accent flex items-center gap-1.5">
+                        <span className="material-symbols-outlined text-[14px] shrink-0">
+                          warning
+                        </span>
+                        <span>{manualEligibility.reason}</span>
+                      </p>
+                    )}
+                  </form>
+                );
+              })()}
             </div>
 
-            {/* 4d. Hammer Terminal Action Buttons */}
-            <div className="pt-5 mt-5 border-t border-border-subtle">
+            {/* 4c. Undo Last Bid & Hammer Terminal Action Buttons */}
+            <div className="pt-5 mt-5 border-t border-border-subtle flex flex-col gap-3">
+              <button
+                type="button"
+                disabled={
+                  !currentLot ||
+                  !activeLot ||
+                  state.currentLotBids.length === 0 ||
+                  isUndoingBid ||
+                  isSubmittingBid ||
+                  isSettling ||
+                  isSessionPausedOrDone
+                }
+                onClick={handleUndoLastBid}
+                className="w-full py-2.5 px-4 bg-surface-dark hover:bg-[#20272e] disabled:opacity-40 disabled:cursor-not-allowed border border-border-subtle hover:border-amber-accent/60 text-text-warm font-mono text-xs font-bold uppercase tracking-wider rounded-lg transition-colors flex items-center justify-center gap-2"
+              >
+                <span className="material-symbols-outlined text-lg text-amber-accent">undo</span>
+                <span>{isUndoingBid ? 'Reversing Last Bid...' : 'Undo Last Bid'}</span>
+              </button>
+
               <div className="grid grid-cols-2 gap-3">
                 <button
                   type="button"
-                  disabled={!currentLot || !activeLot?.leadingTeamId}
+                  disabled={!currentLot || !activeLot?.leadingTeamId || isSubmittingBid || isUndoingBid}
                   onClick={() => setModalAction('SOLD')}
-                  title={!activeLot?.leadingTeamId ? 'Record at least one valid bid before marking sold' : 'Mark lot sold'}
+                  title={
+                    !activeLot?.leadingTeamId
+                      ? 'Record at least one valid bid before marking sold'
+                      : 'Mark lot sold'
+                  }
                   className="py-3 px-4 bg-green-accent/15 hover:bg-green-accent/25 disabled:opacity-40 disabled:cursor-not-allowed border border-green-accent/40 text-green-accent font-heading text-xl font-bold uppercase rounded-lg transition-colors flex items-center justify-center gap-2"
                 >
                   <span className="material-symbols-outlined text-xl">gavel</span>
@@ -814,7 +1046,7 @@ export const LiveAuctionRoom: React.FC = () => {
                 </button>
                 <button
                   type="button"
-                  disabled={!currentLot}
+                  disabled={!currentLot || isSubmittingBid || isUndoingBid}
                   onClick={() => setModalAction('UNSOLD')}
                   className="py-3 px-4 bg-amber-accent/15 hover:bg-amber-accent/25 disabled:opacity-40 disabled:cursor-not-allowed border border-amber-accent/40 text-amber-accent font-heading text-xl font-bold uppercase rounded-lg transition-colors flex items-center justify-center gap-2"
                 >
@@ -822,80 +1054,11 @@ export const LiveAuctionRoom: React.FC = () => {
                   <span>Mark Unsold</span>
                 </button>
               </div>
-              <p className="font-mono text-xs text-text-muted text-center mt-2.5">
+              <p className="font-mono text-xs text-text-muted text-center">
                 {currentLot
                   ? 'Confirming Sold or Unsold concludes the active lot and clears the block.'
                   : 'Controls are on standby until a player is drawn.'}
               </p>
-            </div>
-          </div>
-        </div>
-
-        {/* RIGHT: 5. FRANCHISE BUDGETS & ROSTERS (Full width on lg, Cols 10-12 on xl) */}
-        <div className="lg:col-span-12 xl:col-span-3 flex flex-col">
-          <div className="bg-surface-card border border-border-subtle rounded-xl p-4 sm:p-5 shadow-sm flex flex-col h-full">
-            <div className="flex items-center justify-between pb-3 border-b border-border-subtle mb-3">
-              <h3 className="font-heading text-xl font-bold uppercase tracking-wider text-text-warm flex items-center gap-2">
-                <span className="material-symbols-outlined text-lime-accent text-lg">
-                  account_balance_wallet
-                </span>
-                Franchise Budgets &amp; Rosters
-              </h3>
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 xl:grid-cols-1 gap-2.5 flex-1">
-              {state.teams.map((team) => {
-                const isLeading = state.leadingTeam === team.name;
-                return (
-                  <div
-                    key={team.id}
-                    className={`bg-surface-dark rounded-lg p-3 relative hover-card-elevate transition-all duration-150 flex flex-col justify-between ${
-                      isLeading
-                        ? 'border-2 border-lime-accent/80 shadow-[0_0_12px_rgba(199,243,107,0.12)]'
-                        : 'border border-border-subtle hover:border-text-muted/60'
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-2 mb-0.5">
-                        <span
-                          className={`font-heading text-base xl:text-lg font-bold uppercase truncate ${
-                            isLeading ? 'text-lime-accent' : 'text-text-warm'
-                          }`}
-                          title={team.name}
-                        >
-                          {team.name}
-                        </span>
-                        <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-surface-card border border-border-subtle font-bold text-text-warm shrink-0 whitespace-nowrap">
-                          {team.squadCount} Players
-                        </span>
-                      </div>
-                      <div className="text-xs font-mono text-text-muted mb-2 flex items-center gap-1 truncate">
-                        <span className="text-lime-accent font-semibold">Captain:</span>{' '}
-                        <span className="truncate">{team.captainName}</span>
-                      </div>
-                    </div>
-                    <div className="space-y-1 font-mono text-xs">
-                      <div className="flex justify-between text-text-muted">
-                        <span>Total Purse:</span>
-                        <span className="text-text-warm">
-                          ₹{team.initialPurse.toLocaleString('en-IN')}
-                        </span>
-                      </div>
-                      <div className="flex justify-between text-text-muted">
-                        <span>Spent:</span>
-                        <span className="text-amber-accent">
-                          ₹{team.spentPurse.toLocaleString('en-IN')}
-                        </span>
-                      </div>
-                      <div className="flex justify-between pt-1 border-t border-border-subtle font-bold text-text-warm">
-                        <span>Remaining:</span>
-                        <span className="text-lime-accent">
-                          ₹{team.remainingPurse.toLocaleString('en-IN')}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
             </div>
           </div>
         </div>

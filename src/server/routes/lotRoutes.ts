@@ -786,3 +786,66 @@ export async function handleRecordBid(
     };
   }
 }
+
+/**
+ * POST /api/lots/:id/undo-bid
+ * Atomically reverses the most recently recorded bid on the active lot via osl_undo_last_bid.
+ * Requires administrator authorization.
+ */
+export async function handleUndoLastBid(
+  lotId?: string | null,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const authResult = await verifyUserAuth(authHeader);
+  if (!authResult.authenticated || !authResult.user) {
+    return {
+      status: 401,
+      body: { error: 'Unauthorized: Authentication required.' },
+    };
+  }
+
+  if (!authResult.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required to undo bids.' },
+    };
+  }
+
+  if (!lotId || !uuidRegex.test(lotId)) {
+    return {
+      status: 400,
+      body: { error: 'Invalid or missing required parameter: lotId (valid UUID required).' },
+    };
+  }
+
+  const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
+  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+
+  try {
+    const { data: undoResult, error: undoErr } = await client.rpc('osl_undo_last_bid', {
+      p_lot_id: lotId,
+    });
+
+    if (undoErr) {
+      console.error('[LotRoutes] Error executing osl_undo_last_bid:', undoErr);
+      return {
+        status: 400,
+        body: { error: undoErr.message || 'Database error undoing last bid.' },
+      };
+    }
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        result: undoResult,
+      },
+    };
+  } catch (err: any) {
+    console.error('[LotRoutes] Unexpected error in handleUndoLastBid:', err);
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error while undoing last bid.' },
+    };
+  }
+}
