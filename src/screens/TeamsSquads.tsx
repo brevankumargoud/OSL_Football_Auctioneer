@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useAuction } from '../context/AuctionContext';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { Player, PlayerRole } from '../types';
 import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
 import { uploadPlayerPhoto, deletePlayerPhoto } from '../lib/storageService';
@@ -48,14 +49,7 @@ const CaptainAvatar: React.FC<{
 
 export const TeamsSquads: React.FC = () => {
   const { isAdmin, isCaptain, captainProfile } = useAuth();
-  const [successToast, setSuccessToast] = useState<string | null>(null);
-  const showSuccess = (msg: string) => {
-    setSuccessToast(msg);
-    setTimeout(() => setSuccessToast(null), 3500);
-  };
-  const showError = (err: any, fallback: string) => {
-    setRetainedError(err?.message || fallback);
-  };
+  const { showSuccess, showError } = useToast();
   const {
     state,
     allSquadMembersForTeam,
@@ -264,12 +258,6 @@ export const TeamsSquads: React.FC = () => {
 
   return (
     <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-12 space-y-8">
-      {successToast && (
-        <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-xl font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
-          <span className="material-symbols-outlined text-lg">check_circle</span>
-          <span>{successToast}</span>
-        </div>
-      )}
       {/* 2. TITLE & CONCISE OVERVIEW */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border-slate/40 pb-4">
         <div className="space-y-1">

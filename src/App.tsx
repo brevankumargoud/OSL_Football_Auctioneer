@@ -2,6 +2,7 @@ import React from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate } from 'react-router-dom';
 import { AuctionProvider } from './context/AuctionContext';
 import { AuthProvider, useAuth } from './context/AuthContext';
+import { ToastProvider } from './context/ToastContext';
 import { ProtectedRoute } from './components/ProtectedRoute';
 import { AuthenticatedLayout } from './components/AuthenticatedLayout';
 import { CaptainLayout } from './components/CaptainLayout';
@@ -24,8 +25,9 @@ const RoleAwareTeamsLayout: React.FC = () => {
 export const App: React.FC = () => {
   return (
     <AuthProvider>
-      <AuctionProvider>
-        <Router>
+      <ToastProvider>
+        <AuctionProvider>
+          <Router>
             <ScrollToTop />
             <Routes>
               {/* The ONLY Public Route: Standalone login without application shell */}
@@ -58,9 +60,10 @@ export const App: React.FC = () => {
 
               {/* Fallback (admins -> /, captains -> /teams via ProtectedRoute, unauthenticated -> /login) */}
               <Route path="*" element={<Navigate to="/" replace />} />
-          </Routes>
-        </Router>
-      </AuctionProvider>
+            </Routes>
+          </Router>
+        </AuctionProvider>
+      </ToastProvider>
     </AuthProvider>
   );
 };

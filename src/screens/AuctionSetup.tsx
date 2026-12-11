@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { Player, PlayerPool, PlayerRole, Team } from '../types';
 import { teamService } from '../lib/teamService';
 import {
@@ -51,6 +52,7 @@ export const AuctionSetup: React.FC = () => {
     refreshData,
   } = useAuction();
   const { isAdmin, session } = useAuth();
+  const { showSuccess, showError } = useToast();
   const navigate = useNavigate();
 
   const [poolAPriceInput, setPoolAPriceInput] = useState(
@@ -71,7 +73,9 @@ export const AuctionSetup: React.FC = () => {
   );
   const [deletingPlayer, setDeletingPlayer] = useState<Player | null>(null);
   const [isDeletingPlayer, setIsDeletingPlayer] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
+  const setSetupError = (msg: string | null) => {
+    if (msg) showError(msg);
+  };
   const [playerFilter, setPlayerFilter] = useState<'All' | 'Pool A' | 'Pool B'>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [showStartModal, setShowStartModal] = useState(false);
@@ -91,7 +95,6 @@ export const AuctionSetup: React.FC = () => {
   const [editCaptainRole, setEditCaptainRole] = useState<PlayerRole>('Forward');
   const [editError, setEditError] = useState<string | null>(null);
   const [isSavingTeam, setIsSavingTeam] = useState(false);
-  const [successToast, setSuccessToast] = useState<string | null>(null);
 
   // Captain photograph upload & login provisioning state
   const [uploadingCaptainTeamId, setUploadingCaptainTeamId] = useState<string | null>(null);
@@ -115,22 +118,24 @@ export const AuctionSetup: React.FC = () => {
         }
         setCaptainAccounts(map);
       })
-      .catch(() => {});
+      .catch(() => {
+        // Non-blocking if migration 018 has not been applied yet
+      });
   }, [isAdmin]);
 
   const handleCaptainPhotoUpload = async (team: Team, file: File) => {
     const validationErr = validatePlayerPhotoFile(file);
     if (validationErr) {
-      setSetupError(validationErr);
+      showError(validationErr);
       return;
     }
     setUploadingCaptainTeamId(team.id);
     try {
       await teamService.uploadCaptainPhoto(team.id, file);
       await refreshData();
-      showToast(`Captain photograph updated for ${team.captainName} (${team.name})!`);
+      showSuccess(`Captain photograph updated for ${team.captainName} (${team.name})!`);
     } catch (err: any) {
-      setSetupError(err?.message || 'Failed to upload captain photograph.');
+      showError(err, 'Failed to upload captain photograph.');
     } finally {
       setUploadingCaptainTeamId(null);
     }
@@ -161,7 +166,7 @@ export const AuctionSetup: React.FC = () => {
       }));
       setProvisioningTeam(null);
       setCaptainPasswordInput('');
-      showToast(`Captain login saved for ${saved.captainName} (${saved.teamName}).`);
+      showSuccess(`Captain login saved for ${saved.captainName} (${saved.teamName}).`);
     } catch (err: any) {
       setCaptainProvisionError(err.message || 'Failed to save captain login.');
     } finally {
@@ -195,8 +200,7 @@ export const AuctionSetup: React.FC = () => {
   const [isSavingComposition, setIsSavingComposition] = useState(false);
 
   const showToast = (msg: string) => {
-    setSuccessToast(msg);
-    setTimeout(() => setSuccessToast(null), 3500);
+    showSuccess(msg);
   };
 
   // Sync pool price, global purse, and squad composition inputs when DB values hydrate
@@ -659,29 +663,7 @@ export const AuctionSetup: React.FC = () => {
 
   return (
     <main className="w-full pt-20 pb-16 flex-1 bg-[#101418]">
-      {successToast && (
-        <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-xl font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
-          <span className="material-symbols-outlined text-lg">check_circle</span>
-          <span>{successToast}</span>
-        </div>
-      )}
       <div className="w-full max-w-7xl mx-auto px-4 md:px-6 flex flex-col gap-8">
-        {setupError && (
-          <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-base text-red-400">error</span>
-              <span>{setupError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSetupError(null)}
-              className="text-red-300 hover:text-white"
-              aria-label="Dismiss error"
-            >
-              <span className="material-symbols-outlined text-base">close</span>
-            </button>
-          </div>
-        )}
 
         {/* TITLE SECTION + TOP-RIGHT AUCTION CONTROL PANEL */}
         <div className="border-b border-[#242B33] pb-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">

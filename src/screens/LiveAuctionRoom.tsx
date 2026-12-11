@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
+import { useToast } from '../context/ToastContext';
 import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
 import { resolvePlayerPhotoUrl } from '../lib/storageService';
 import { Modal } from '../components/Modal';
@@ -30,6 +31,7 @@ export const LiveAuctionRoom: React.FC = () => {
     poolBUnsoldQueue,
   } = useAuction();
 
+  const { showSuccess, showError } = useToast();
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [isSettling, setIsSettling] = useState<boolean>(false);
   const [isSubmittingBid, setIsSubmittingBid] = useState<boolean>(false);
@@ -37,8 +39,6 @@ export const LiveAuctionRoom: React.FC = () => {
   const [isTransitioning, setIsTransitioning] = useState<boolean>(false);
   const [isStoppingSession, setIsStoppingSession] = useState<boolean>(false);
   const [showStopSessionModal, setShowStopSessionModal] = useState<boolean>(false);
-  const [drawError, setDrawError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState<boolean>(false);
   const [inspectedHistoryItem, setInspectedHistoryItem] = useState<AuctionHistoryItem | null>(null);
 
@@ -73,7 +73,6 @@ export const LiveAuctionRoom: React.FC = () => {
   // Local state for bid input and modal
   const [bidInputValue, setBidInputValue] = useState<string>('10,500');
   const [modalAction, setModalAction] = useState<'SOLD' | 'UNSOLD' | null>(null);
-  const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
 
   // Close modal on Escape key
   useEffect(() => {
@@ -198,9 +197,14 @@ export const LiveAuctionRoom: React.FC = () => {
     }
   };
 
+  const setActionError = (msg: string | null) => {
+    if (msg) showError(msg);
+  };
+  const setDrawError = (msg: string | null) => {
+    if (msg) showError(msg);
+  };
   const showFeedback = (msg: string) => {
-    setFeedbackMessage(msg);
-    setTimeout(() => setFeedbackMessage(null), 3000);
+    showSuccess(msg);
   };
 
   // Authoritative database player draw handler
@@ -360,28 +364,6 @@ export const LiveAuctionRoom: React.FC = () => {
           )}
         </div>
       </div>
-      {feedbackMessage && (
-        <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-lg font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
-          <span className="material-symbols-outlined text-lg">check_circle</span>
-          <span>{feedbackMessage}</span>
-        </div>
-      )}
-      {actionError && (
-        <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <span className="material-symbols-outlined text-base text-red-400">error</span>
-            <span>{actionError}</span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setActionError(null)}
-            className="text-red-300 hover:text-white"
-            aria-label="Dismiss error"
-          >
-            <span className="material-symbols-outlined text-base">close</span>
-          </button>
-        </div>
-      )}
       {/* POOL PROGRESSION / TRANSITION BANNERS */}
       {isPoolAComplete && !isAuctionFinished && (
         <div className="bg-surface-card border-2 border-accent-lime/60 rounded-xl p-5 flex flex-col sm:flex-row items-center justify-between gap-4 shadow-lg bg-gradient-to-r from-surface-card to-[#1d261e]">
@@ -691,12 +673,6 @@ export const LiveAuctionRoom: React.FC = () => {
                   : `Previous lot settled. Draw a random player from ${state.activePool} to commence bidding.`}
               </p>
 
-              {drawError && (
-                <div className="mb-4 px-4 py-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 font-mono text-xs flex items-center gap-2.5 max-w-md text-left">
-                  <span className="material-symbols-outlined text-base text-red-400 shrink-0">error</span>
-                  <span>{drawError}</span>
-                </div>
-              )}
               {/* DRAW NEXT PLAYER BUTTON */}
               <button
                 type="button"

@@ -1,13 +1,13 @@
 import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
+import { useToast } from '../context/ToastContext';
 import { ResetAuctionDataModal } from '../components/ResetAuctionDataModal';
 
 export const AuctionDashboard: React.FC = () => {
   const { state, activeSession, isLoading } = useAuction();
+  const { showSuccess, showError } = useToast();
   const [showFullResetModal, setShowFullResetModal] = useState(false);
-  const [resetToast, setResetToast] = useState<string | null>(null);
-  const [resetError, setResetError] = useState<string | null>(null);
 
   const isDraftUnstarted = !activeSession || activeSession.status === 'draft';
   const auctionablePlayers = isDraftUnstarted
@@ -40,30 +40,7 @@ export const AuctionDashboard: React.FC = () => {
 
   return (
     <main className="w-full pt-16 flex-1 bg-surface">
-      {resetToast && (
-        <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-lg font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
-          <span className="material-symbols-outlined text-lg">check_circle</span>
-          <span>{resetToast}</span>
-        </div>
-      )}
-
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-8 flex flex-col gap-8">
-        {resetError && (
-          <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-base text-red-400">error</span>
-              <span>{resetError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setResetError(null)}
-              className="text-red-300 hover:text-white"
-              aria-label="Dismiss error"
-            >
-              <span className="material-symbols-outlined text-base">close</span>
-            </button>
-          </div>
-        )}
 
         {/* 2. CLEAN TITLE & STATUS */}
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pb-2 border-b border-surface-border">
@@ -86,7 +63,6 @@ export const AuctionDashboard: React.FC = () => {
             <button
               type="button"
               onClick={() => {
-                setResetError(null);
                 setShowFullResetModal(true);
               }}
               className="inline-flex items-center gap-2 bg-red-600/15 hover:bg-red-600/25 border border-red-500/50 text-red-300 px-4 py-2.5 rounded-md font-label-caps text-base font-bold uppercase tracking-wider transition-all duration-150 active:scale-95"
@@ -422,12 +398,11 @@ export const AuctionDashboard: React.FC = () => {
         isOpen={showFullResetModal}
         onClose={() => setShowFullResetModal(false)}
         onSuccess={(deletedPhotoCount) => {
-          setResetToast(
+          showSuccess(
             `Fresh Auction Day Reset complete (${deletedPhotoCount} photo(s) cleaned).`
           );
-          setTimeout(() => setResetToast(null), 4000);
         }}
-        onError={(msg) => setResetError(msg)}
+        onError={(msg) => showError(msg)}
       />
     </main>
   );
