@@ -5,6 +5,8 @@ export interface AuthenticatedUser {
   email?: string;
   role?: string;
   isAdmin: boolean;
+  isCaptain: boolean;
+  captainTeamId?: string | null;
 }
 
 export interface AuthVerificationResult {
@@ -78,13 +80,37 @@ export async function verifyUserAuth(
       isAdmin = true;
     }
 
+    // 3. If not an administrator, verify whether the user is a registered team captain
+    let isCaptain = false;
+    let captainTeamId: string | null = null;
+    if (!isAdmin) {
+      const { data: capProfile, error: capErr } = await client.rpc('get_my_captain_profile');
+      if (!capErr && capProfile && capProfile.is_captain === true && capProfile.team_id) {
+        isCaptain = true;
+        captainTeamId = String(capProfile.team_id);
+      } else {
+        const { data: capRows, error: capTableErr } = await client
+          .from('app_captain_users')
+          .select('team_id')
+          .eq('user_id', user.id)
+          .limit(1);
+
+        if (!capTableErr && Array.isArray(capRows) && capRows.length > 0) {
+          isCaptain = true;
+          captainTeamId = String(capRows[0].team_id);
+        }
+      }
+    }
+
     return {
       authenticated: true,
       user: {
         id: user.id,
         email: user.email,
-        role: user.app_metadata?.role,
+        role: isAdmin ? (user.app_metadata?.role || 'auction_admin') : isCaptain ? 'captain' : user.app_metadata?.role,
         isAdmin,
+        isCaptain,
+        captainTeamId,
       },
     };
   } catch (err: any) {

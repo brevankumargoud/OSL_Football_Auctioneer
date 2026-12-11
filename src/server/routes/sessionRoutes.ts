@@ -2,8 +2,25 @@ import { z } from 'zod';
 import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
 import type { DbAuctionSession } from '../../types/database.ts';
+import { validateSquadCompositionConfig } from '../../utils/purseProtection.ts';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const squadCompositionSchema = z.object({
+  minSquadSize: z
+    .number({ message: 'Minimum Squad Size must be a valid integer.' })
+    .int('Minimum Squad Size must be a whole number.')
+    .positive('Minimum Squad Size must be greater than zero.'),
+  minPoolAPlayers: z
+    .number({ message: 'Minimum Players from Pool A must be a valid integer.' })
+    .int('Minimum Players from Pool A must be a whole number.')
+    .nonnegative('Minimum Players from Pool A must be zero or greater.')
+    .nullable(),
+  minPoolBPlayers: z
+    .number({ message: 'Minimum Players from Pool B must be a valid integer.' })
+    .int('Minimum Players from Pool B must be a whole number.')
+    .nonnegative('Minimum Players from Pool B must be zero or greater.'),
+});
 
 const transitionStageSchema = z.object({
   nextStage: z.enum([
@@ -243,7 +260,7 @@ export async function handleGetSetupSettings(): Promise<{ status: number; body: 
   try {
     const { data, error } = await serverSupabase
       .from('auction_setup_settings')
-      .select('initial_purse_per_team, updated_at')
+      .select('initial_purse_per_team, min_squad_size, min_pool_a_players, min_pool_b_players, updated_at')
       .eq('id', 'default')
       .single();
 
@@ -258,6 +275,12 @@ export async function handleGetSetupSettings(): Promise<{ status: number; body: 
       status: 200,
       body: {
         initialPursePerTeam: Number(data?.initial_purse_per_team ?? 100000),
+        minSquadSize: Number(data?.min_squad_size ?? 1),
+        minPoolAPlayers:
+          data?.min_pool_a_players === null || data?.min_pool_a_players === undefined
+            ? null
+            : Number(data.min_pool_a_players),
+        minPoolBPlayers: Number(data?.min_pool_b_players ?? 0),
         updatedAt: data?.updated_at || null,
       },
     };
@@ -493,5 +516,155 @@ export async function handleResetEntireAuctionData(
   } catch (err: any) {
     console.error('[SessionRoutes] Unexpected error in handleResetEntireAuctionData:', err);
     return { status: 500, body: { error: err.message || 'Internal server error resetting auction data.' } };
+  }
+}
+
+/**
+ * PATCH /api/sessions/:id/squad-composition
+ * Updates per-session squad composition & purse protection thresholds.
+ * Validates against existing squad compositions, remaining purses, and active lot state.
+ */
+export async function handleUpdateSquadComposition(
+  sessionId: string,
+  rawBody: any,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: 'Forbidden: Administrator privileges required.' } };
+  }
+  if (!uuidRegex.test(sessionId)) {
+    return { status: 400, body: { error: 'Invalid sessionId (valid UUID required).' } };
+  }
+
+  const parsed = squadCompositionSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || 'Validation Error';
+    return {
+      status: 400,
+      body: { error: firstIssue, details: parsed.error.format() },
+    };
+  }
+
+  const ruleCheck = validateSquadCompositionConfig(parsed.data);
+  if (!ruleCheck.valid) {
+    return {
+      status: 400,
+      body: { error: ruleCheck.error || 'Invalid squad composition configuration.' },
+    };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_update_squad_composition', {
+      p_session_id: sessionId,
+      p_min_squad_size: parsed.data.minSquadSize,
+      p_min_pool_a_players: parsed.data.minPoolAPlayers,
+      p_min_pool_b_players: parsed.data.minPoolBPlayers,
+    });
+
+    if (error) {
+      const msg = error.message || 'Failed to update squad composition settings.';
+      const status = msg.includes('Access Denied')
+        ? 403
+        : msg.includes('not found')
+        ? 404
+        : 400;
+      return { status, body: { error: msg } };
+    }
+
+    const { data: updatedSession } = await client
+      .from('auction_sessions')
+      .select('*')
+      .eq('id', sessionId)
+      .single();
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        result: data,
+        session: updatedSession || null,
+      },
+    };
+  } catch (err: any) {
+    console.error('[SessionRoutes] Unexpected error in handleUpdateSquadComposition:', err);
+    return { status: 500, body: { error: err.message || 'Internal server error.' } };
+  }
+}
+
+/**
+ * PATCH /api/setup/squad-composition
+ * Saves setup-level squad composition for the next auction session without
+ * modifying any historical or completed session records.
+ */
+export async function handleUpdateSetupSquadComposition(
+  rawBody: any,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: 'Forbidden: Administrator privileges required.' } };
+  }
+
+  const parsed = squadCompositionSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || 'Validation Error';
+    return {
+      status: 400,
+      body: { error: firstIssue, details: parsed.error.format() },
+    };
+  }
+
+  const ruleCheck = validateSquadCompositionConfig(parsed.data);
+  if (!ruleCheck.valid) {
+    return {
+      status: 400,
+      body: { error: ruleCheck.error || 'Invalid squad composition configuration.' },
+    };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_save_setup_squad_composition', {
+      p_min_squad_size: parsed.data.minSquadSize,
+      p_min_pool_a_players: parsed.data.minPoolAPlayers,
+      p_min_pool_b_players: parsed.data.minPoolBPlayers,
+    });
+
+    if (error) {
+      const msg = error.message || 'Failed to save setup squad composition settings.';
+      const status = msg.includes('Access Denied') ? 403 : 400;
+      return { status, body: { error: msg } };
+    }
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        result: data,
+        squadComposition: {
+          minSquadSize: Number(data?.min_squad_size ?? parsed.data.minSquadSize),
+          minPoolAPlayers:
+            data?.min_pool_a_players === null || data?.min_pool_a_players === undefined
+              ? null
+              : Number(data.min_pool_a_players),
+          minPoolBPlayers: Number(data?.min_pool_b_players ?? parsed.data.minPoolBPlayers),
+        },
+      },
+    };
+  } catch (err: any) {
+    console.error('[SessionRoutes] Unexpected error in handleUpdateSetupSquadComposition:', err);
+    return { status: 500, body: { error: err.message || 'Internal server error.' } };
   }
 }

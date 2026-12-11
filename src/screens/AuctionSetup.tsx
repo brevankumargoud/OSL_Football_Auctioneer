@@ -2,12 +2,18 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
 import { useAuth } from '../context/AuthContext';
+import { useToast } from '../context/ToastContext';
 import { Player, PlayerPool, PlayerRole, Team } from '../types';
 import { teamService } from '../lib/teamService';
-import { uploadPlayerPhoto, deletePlayerPhoto } from '../lib/storageService';
+import {
+  uploadPlayerPhoto,
+  deletePlayerPhoto,
+  validatePlayerPhotoFile,
+} from '../lib/storageService';
 import { Modal } from '../components/Modal';
 import { PlayerPhotoField } from '../components/PlayerPhotoField';
 import { sanitizeUserFacingError } from '../utils/errorMessages';
+import { validateSquadCompositionConfig } from '../utils/purseProtection';
 
 function deriveTeamShortCode(teamName: string, fallback: string): string {
   const cleaned = teamName.trim();
@@ -33,16 +39,20 @@ export const AuctionSetup: React.FC = () => {
     retainedPlayers,
     poolConfigs,
     setupInitialPurse,
+    squadComposition,
+    setupSquadComposition,
     createPlayer,
     updatePlayer,
     deletePlayer,
     updatePoolConfigurations,
+    updateSquadComposition,
     createAndStartNewSession,
     emergencyRemoveStagedPlayers,
     updateSessionInitialPurse,
     refreshData,
   } = useAuction();
   const { isAdmin, session } = useAuth();
+  const { showSuccess, showError } = useToast();
   const navigate = useNavigate();
 
   const [poolAPriceInput, setPoolAPriceInput] = useState(
@@ -63,7 +73,9 @@ export const AuctionSetup: React.FC = () => {
   );
   const [deletingPlayer, setDeletingPlayer] = useState<Player | null>(null);
   const [isDeletingPlayer, setIsDeletingPlayer] = useState(false);
-  const [setupError, setSetupError] = useState<string | null>(null);
+  const setSetupError = (msg: string | null) => {
+    if (msg) showError(msg);
+  };
   const [playerFilter, setPlayerFilter] = useState<'All' | 'Pool A' | 'Pool B'>('All');
   const [searchQuery, setSearchQuery] = useState('');
   const [showStartModal, setShowStartModal] = useState(false);
@@ -83,7 +95,84 @@ export const AuctionSetup: React.FC = () => {
   const [editCaptainRole, setEditCaptainRole] = useState<PlayerRole>('Forward');
   const [editError, setEditError] = useState<string | null>(null);
   const [isSavingTeam, setIsSavingTeam] = useState(false);
-  const [successToast, setSuccessToast] = useState<string | null>(null);
+
+  // Captain photograph upload & login provisioning state
+  const [uploadingCaptainTeamId, setUploadingCaptainTeamId] = useState<string | null>(null);
+  const [provisioningTeam, setProvisioningTeam] = useState<Team | null>(null);
+  const [captainEmailInput, setCaptainEmailInput] = useState('');
+  const [captainPasswordInput, setCaptainPasswordInput] = useState('');
+  const [isProvisioningCaptain, setIsProvisioningCaptain] = useState(false);
+  const [captainProvisionError, setCaptainProvisionError] = useState<string | null>(null);
+  const [captainAccounts, setCaptainAccounts] = useState<
+    Record<string, { provisioned: boolean; email: string | null }>
+  >({});
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    teamService
+      .getAdminCaptains()
+      .then((res) => {
+        const map: Record<string, { provisioned: boolean; email: string | null }> = {};
+        for (const c of res.captains || []) {
+          map[c.teamId] = { provisioned: c.provisioned, email: c.email };
+        }
+        setCaptainAccounts(map);
+      })
+      .catch(() => {
+        // Non-blocking if migration 018 has not been applied yet
+      });
+  }, [isAdmin]);
+
+  const handleCaptainPhotoUpload = async (team: Team, file: File) => {
+    const validationErr = validatePlayerPhotoFile(file);
+    if (validationErr) {
+      showError(validationErr);
+      return;
+    }
+    setUploadingCaptainTeamId(team.id);
+    try {
+      await teamService.uploadCaptainPhoto(team.id, file);
+      await refreshData();
+      showSuccess(`Captain photograph updated for ${team.captainName} (${team.name})!`);
+    } catch (err: any) {
+      showError(err, 'Failed to upload captain photograph.');
+    } finally {
+      setUploadingCaptainTeamId(null);
+    }
+  };
+
+  const handleOpenProvisionModal = (team: Team) => {
+    const existing = captainAccounts[team.id];
+    setProvisioningTeam(team);
+    setCaptainEmailInput(existing?.email || '');
+    setCaptainPasswordInput('');
+    setCaptainProvisionError(null);
+  };
+
+  const handleSaveCaptainAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!provisioningTeam) return;
+    setCaptainProvisionError(null);
+    setIsProvisioningCaptain(true);
+    try {
+      const saved = await teamService.provisionCaptain({
+        teamId: provisioningTeam.id,
+        email: captainEmailInput.trim(),
+        password: captainPasswordInput,
+      });
+      setCaptainAccounts((prev) => ({
+        ...prev,
+        [provisioningTeam.id]: { provisioned: true, email: saved.email },
+      }));
+      setProvisioningTeam(null);
+      setCaptainPasswordInput('');
+      showSuccess(`Captain login saved for ${saved.captainName} (${saved.teamName}).`);
+    } catch (err: any) {
+      setCaptainProvisionError(err.message || 'Failed to save captain login.');
+    } finally {
+      setIsProvisioningCaptain(false);
+    }
+  };
 
   // Global Initial Purse Per Team state (always editable; applies to next session without affecting live auction)
   const [globalPurseInput, setGlobalPurseInput] = useState(
@@ -91,12 +180,30 @@ export const AuctionSetup: React.FC = () => {
   );
   const [isSavingGlobalPurse, setIsSavingGlobalPurse] = useState(false);
 
+  const displayedSquadComposition =
+    activeSession && activeSession.status !== 'completed'
+      ? squadComposition
+      : setupSquadComposition;
+
+  // Squad Composition & Purse Protection state (persisted per active session and/or setup defaults)
+  const [minSquadSizeInput, setMinSquadSizeInput] = useState(
+    String(displayedSquadComposition.minSquadSize)
+  );
+  const [minPoolAInput, setMinPoolAInput] = useState(
+    displayedSquadComposition.minPoolAPlayers === null
+      ? ''
+      : String(displayedSquadComposition.minPoolAPlayers)
+  );
+  const [minPoolBInput, setMinPoolBInput] = useState(
+    String(displayedSquadComposition.minPoolBPlayers)
+  );
+  const [isSavingComposition, setIsSavingComposition] = useState(false);
+
   const showToast = (msg: string) => {
-    setSuccessToast(msg);
-    setTimeout(() => setSuccessToast(null), 3500);
+    showSuccess(msg);
   };
 
-  // Sync pool price and global purse inputs when DB values hydrate
+  // Sync pool price, global purse, and squad composition inputs when DB values hydrate
   useEffect(() => {
     setPoolAPriceInput(state.poolABasePrice.toLocaleString('en-IN'));
     setPoolBPriceInput(state.poolBBasePrice.toLocaleString('en-IN'));
@@ -105,6 +212,64 @@ export const AuctionSetup: React.FC = () => {
   useEffect(() => {
     setGlobalPurseInput(setupInitialPurse.toLocaleString('en-IN'));
   }, [setupInitialPurse]);
+
+  useEffect(() => {
+    setMinSquadSizeInput(String(displayedSquadComposition.minSquadSize));
+    setMinPoolAInput(
+      displayedSquadComposition.minPoolAPlayers === null
+        ? ''
+        : String(displayedSquadComposition.minPoolAPlayers)
+    );
+    setMinPoolBInput(String(displayedSquadComposition.minPoolBPlayers));
+  }, [
+    displayedSquadComposition.minSquadSize,
+    displayedSquadComposition.minPoolAPlayers,
+    displayedSquadComposition.minPoolBPlayers,
+  ]);
+
+  const handleSaveSquadComposition = async () => {
+    const trimmedSquad = minSquadSizeInput.trim();
+    const trimmedPoolA = minPoolAInput.trim();
+    const trimmedPoolB = minPoolBInput.trim();
+
+    if (!/^\d+$/.test(trimmedSquad)) {
+      setSetupError('Minimum Squad Size must be a positive whole number.');
+      return;
+    }
+    if (trimmedPoolA !== '' && !/^\d+$/.test(trimmedPoolA)) {
+      setSetupError('Minimum Players from Pool A must be a non-negative whole number or left empty.');
+      return;
+    }
+    if (!/^\d+$/.test(trimmedPoolB)) {
+      setSetupError('Minimum Players from Pool B must be a non-negative whole number.');
+      return;
+    }
+
+    const parsedConfig = {
+      minSquadSize: Number(trimmedSquad),
+      minPoolAPlayers: trimmedPoolA === '' ? null : Number(trimmedPoolA),
+      minPoolBPlayers: Number(trimmedPoolB),
+    };
+
+    const validation = validateSquadCompositionConfig(parsedConfig);
+    if (!validation.valid) {
+      setSetupError(validation.error || 'Invalid squad composition configuration.');
+      return;
+    }
+
+    setIsSavingComposition(true);
+    setSetupError(null);
+    try {
+      await updateSquadComposition(parsedConfig);
+      showToast('Squad Composition & Purse Protection settings saved to session!');
+    } catch (err: any) {
+      setSetupError(
+        sanitizeUserFacingError(err, 'Failed to save squad composition configuration.')
+      );
+    } finally {
+      setIsSavingComposition(false);
+    }
+  };
 
   const handleSaveGlobalPurse = async () => {
     const numeric = Number(globalPurseInput.replace(/,/g, '').trim());
@@ -498,32 +663,7 @@ export const AuctionSetup: React.FC = () => {
 
   return (
     <main className="w-full pt-20 pb-16 flex-1 bg-[#101418]">
-      {/* Toast Feedback Notification */}
-      {successToast && (
-        <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-xl font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
-          <span className="material-symbols-outlined text-lg">check_circle</span>
-          <span>{successToast}</span>
-        </div>
-      )}
-
       <div className="w-full max-w-7xl mx-auto px-4 md:px-6 flex flex-col gap-8">
-        {/* Error Feedback Banner */}
-        {setupError && (
-          <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-4 py-3 rounded-xl font-mono text-xs flex items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-base text-red-400">error</span>
-              <span>{setupError}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSetupError(null)}
-              className="text-red-300 hover:text-white"
-              aria-label="Dismiss error"
-            >
-              <span className="material-symbols-outlined text-base">close</span>
-            </button>
-          </div>
-        )}
 
         {/* TITLE SECTION + TOP-RIGHT AUCTION CONTROL PANEL */}
         <div className="border-b border-[#242B33] pb-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -626,21 +766,70 @@ export const AuctionSetup: React.FC = () => {
                     <h3 className="font-display text-xl font-bold uppercase text-[#F4F5F0] leading-tight">
                       {team.name}
                     </h3>
-                    <div className="mt-2.5 flex items-center gap-1.5 bg-[#181E24] px-2 py-1.5 rounded border border-[#343D48]/70">
-                      <span className="material-symbols-outlined text-[16px] text-[#C7F36B]">
-                        verified_user
-                      </span>
-                      <div className="flex flex-col">
+                    <div className="mt-2.5 flex items-center gap-2.5 bg-[#181E24] px-2.5 py-2 rounded border border-[#343D48]/70">
+                      {team.captainPhotoUrl ? (
+                        <img
+                          src={team.captainPhotoUrl}
+                          alt={team.captainName}
+                          className="w-9 h-9 rounded-full object-cover object-top border border-[#C7F36B]/50 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-9 h-9 rounded-full bg-[#101418] border border-[#343D48] flex items-center justify-center font-display text-xs font-bold text-[#C7F36B] shrink-0">
+                          {team.captainName.slice(0, 2).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="flex flex-col min-w-0">
                         <span className="text-[11px] font-mono text-[#8E98A5] uppercase leading-none">
                           Captain
                         </span>
-                        <span className="text-xs font-medium text-[#F4F5F0] leading-tight">
+                        <span className="text-xs font-medium text-[#F4F5F0] leading-tight truncate">
                           {team.captainName}{' '}
                           <span className="text-[#8E98A5] text-[11px]">
                             ({roleAbbr})
                           </span>
                         </span>
                       </div>
+                    </div>
+                    <div className="mt-2 flex items-center gap-1.5">
+                      <label
+                        className={`flex-1 px-2 py-1 rounded bg-[#101418] hover:bg-[#1E252D] border border-[#343D48] hover:border-[#C7F36B]/60 text-[11px] font-mono font-bold text-[#F4F5F0] hover:text-[#C7F36B] transition-colors flex items-center justify-center gap-1 cursor-pointer ${
+                          uploadingCaptainTeamId === team.id ? 'opacity-50 pointer-events-none' : ''
+                        }`}
+                      >
+                        <span className="material-symbols-outlined text-[14px]">photo_camera</span>
+                        <span>
+                          {uploadingCaptainTeamId === team.id
+                            ? 'Uploading...'
+                            : team.captainPhotoUrl
+                            ? 'Replace Photo'
+                            : 'Captain Photo'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleCaptainPhotoUpload(team, file);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenProvisionModal(team)}
+                        className="px-2 py-1 rounded bg-[#101418] hover:bg-[#1E252D] border border-[#343D48] hover:border-[#C7F36B]/60 text-[11px] font-mono font-bold text-[#8E98A5] hover:text-[#C7F36B] transition-colors flex items-center gap-1"
+                        title={
+                          captainAccounts[team.id]?.provisioned
+                            ? `Captain login active (${captainAccounts[team.id]?.email})`
+                            : 'Configure captain login credentials'
+                        }
+                      >
+                        <span className="material-symbols-outlined text-[14px]">
+                          {captainAccounts[team.id]?.provisioned ? 'key' : 'person_add'}
+                        </span>
+                        <span>{captainAccounts[team.id]?.provisioned ? 'Account' : 'Login'}</span>
+                      </button>
                     </div>
                   </div>
                   <div>
@@ -797,6 +986,145 @@ export const AuctionSetup: React.FC = () => {
                     onChange={(e) => setPoolBPriceInput(e.target.value)}
                   />
                 </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* SECTION B2: SQUAD COMPOSITION & PURSE PROTECTION */}
+        <section className="flex flex-col gap-4">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="w-2.5 h-2.5 rounded-full bg-[#C7F36B]"></span>
+              <h2 className="font-display text-2xl font-bold uppercase tracking-tight text-[#F4F5F0]">
+                Squad Composition &amp; Purse Protection
+              </h2>
+              <span className="font-mono text-xs text-[#8E98A5] bg-[#181E24] px-2 py-0.5 rounded border border-[#242B33]">
+                {activeSession && activeSession.status !== 'completed'
+                  ? 'Active Session & Next Start'
+                  : 'Next Auction Setup'}
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={isSavingComposition}
+              onClick={handleSaveSquadComposition}
+              className="px-4 py-1.5 rounded bg-[#C7F36B] hover:bg-[#b8e75b] disabled:opacity-50 text-[#132200] text-xs font-mono font-bold uppercase flex items-center gap-1.5 transition-colors self-start sm:self-auto"
+            >
+              <span className="material-symbols-outlined text-[16px]">shield</span>
+              <span>{isSavingComposition ? 'Saving...' : 'Save Squad Rules'}</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Minimum Squad Size */}
+            <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs font-bold text-[#C7F36B] bg-[#101418] px-2 py-0.5 rounded border border-[#343D48]">
+                    REQUIRED // &gt; 0
+                  </span>
+                  <span className="font-mono text-xs text-[#8E98A5]">Total Roster</span>
+                </div>
+                <h3 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mt-2">
+                  Minimum Squad Size
+                </h3>
+                <p className="text-xs font-mono text-[#8E98A5] mt-1">
+                  Includes captain, retained players, and auction-purchased players.
+                </p>
+              </div>
+              <div className="bg-[#181E24] p-3 rounded border border-[#343D48] flex items-center justify-between gap-4">
+                <label
+                  className="font-mono text-[11px] text-[#8E98A5] uppercase"
+                  htmlFor="min-squad-size"
+                >
+                  Players Per Team
+                </label>
+                <input
+                  id="min-squad-size"
+                  type="number"
+                  min={1}
+                  step={1}
+                  disabled={isSavingComposition}
+                  value={minSquadSizeInput}
+                  onChange={(e) => setMinSquadSizeInput(e.target.value)}
+                  className="w-24 bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] focus:border-[#C7F36B] font-mono text-base font-bold text-[#F4F5F0] text-right focus:outline-none disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            {/* Minimum Players from Pool A (Optional) */}
+            <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs font-bold text-[#F4F5F0] bg-[#101418] px-2 py-0.5 rounded border border-[#343D48]">
+                    OPTIONAL // NULLABLE
+                  </span>
+                  <span className="font-mono text-xs text-[#8E98A5]">
+                    {minPoolAInput.trim() === '' ? 'Disabled' : 'Active'}
+                  </span>
+                </div>
+                <h3 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mt-2">
+                  Minimum Players from Pool A
+                </h3>
+                <p className="text-xs font-mono text-[#8E98A5] mt-1">
+                  Leave empty to disable Pool A minimum requirement completely.
+                </p>
+              </div>
+              <div className="bg-[#181E24] p-3 rounded border border-[#343D48] flex items-center justify-between gap-4">
+                <label
+                  className="font-mono text-[11px] text-[#8E98A5] uppercase"
+                  htmlFor="min-pool-a-players"
+                >
+                  Pool A Minimum
+                </label>
+                <input
+                  id="min-pool-a-players"
+                  type="number"
+                  min={0}
+                  step={1}
+                  placeholder="Optional"
+                  disabled={isSavingComposition}
+                  value={minPoolAInput}
+                  onChange={(e) => setMinPoolAInput(e.target.value)}
+                  className="w-24 bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] focus:border-[#C7F36B] font-mono text-base font-bold text-[#F4F5F0] placeholder-[#525D6A] text-right focus:outline-none disabled:opacity-60"
+                />
+              </div>
+            </div>
+
+            {/* Minimum Players from Pool B */}
+            <div className="bg-[#242B33] border border-[#343D48] rounded-lg p-5 flex flex-col justify-between gap-4">
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <span className="font-mono text-xs font-bold text-[#C7F36B] bg-[#101418] px-2 py-0.5 rounded border border-[#343D48]">
+                    REQUIRED // &gt;= 0
+                  </span>
+                  <span className="font-mono text-xs text-[#8E98A5]">Purse Reserve</span>
+                </div>
+                <h3 className="font-display text-2xl font-bold uppercase text-[#F4F5F0] mt-2">
+                  Minimum Players from Pool B
+                </h3>
+                <p className="text-xs font-mono text-[#8E98A5] mt-1">
+                  Minimum Pool B auction acquisitions protected at Pool B base price.
+                </p>
+              </div>
+              <div className="bg-[#181E24] p-3 rounded border border-[#343D48] flex items-center justify-between gap-4">
+                <label
+                  className="font-mono text-[11px] text-[#8E98A5] uppercase"
+                  htmlFor="min-pool-b-players"
+                >
+                  Pool B Minimum
+                </label>
+                <input
+                  id="min-pool-b-players"
+                  type="number"
+                  min={0}
+                  step={1}
+                  disabled={isSavingComposition}
+                  value={minPoolBInput}
+                  onChange={(e) => setMinPoolBInput(e.target.value)}
+                  className="w-24 bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] focus:border-[#C7F36B] font-mono text-base font-bold text-[#F4F5F0] text-right focus:outline-none disabled:opacity-60"
+                />
               </div>
             </div>
           </div>
@@ -1453,6 +1781,96 @@ export const AuctionSetup: React.FC = () => {
               </div>
             </form>
           </div>
+        )}
+      </Modal>
+
+      {/* CAPTAIN ACCOUNT PROVISIONING MODAL */}
+      <Modal
+        isOpen={Boolean(provisioningTeam)}
+        onClose={() => !isProvisioningCaptain && setProvisioningTeam(null)}
+        ariaLabel="Captain Portal Account"
+        maxWidthClass="max-w-md"
+        disableClose={isProvisioningCaptain}
+      >
+        {provisioningTeam && (
+          <form onSubmit={handleSaveCaptainAccount} className="p-5 flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#343D48]">
+              <div>
+                <h3 className="font-display text-xl font-bold uppercase text-[#F4F5F0]">
+                  Captain Portal Account
+                </h3>
+                <p className="font-mono text-xs text-[#C7F36B] mt-0.5">
+                  {provisioningTeam.name} • {provisioningTeam.captainName}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isProvisioningCaptain}
+                onClick={() => setProvisioningTeam(null)}
+                className="text-[#8E98A5] hover:text-white disabled:opacity-50"
+                aria-label="Close modal"
+              >
+                <span className="material-symbols-outlined text-lg">close</span>
+              </button>
+            </div>
+            {captainProvisionError && (
+              <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-3 py-2.5 rounded-lg font-mono text-xs">
+                {captainProvisionError}
+              </div>
+            )}
+            <p className="font-mono text-xs text-[#8E98A5] leading-relaxed">
+              Assign a dedicated login account for <strong className="text-[#F4F5F0]">{provisioningTeam.captainName}</strong>.
+              Captains are permanently bound to <strong className="text-[#C7F36B]">{provisioningTeam.name}</strong> with strict read-only access to the Teams &amp; Squads portal.
+            </p>
+            <div>
+              <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                Captain Email <span className="text-[#C7F36B]">*</span>
+              </label>
+              <input
+                type="email"
+                required
+                value={captainEmailInput}
+                onChange={(e) => setCaptainEmailInput(e.target.value)}
+                placeholder="captain@osl.local"
+                className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                {captainAccounts[provisioningTeam.id]?.provisioned
+                  ? 'New Password (min 8 chars)'
+                  : 'Initial Password (min 8 chars)'}{' '}
+                <span className="text-[#C7F36B]">*</span>
+              </label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={captainPasswordInput}
+                onChange={(e) => setCaptainPasswordInput(e.target.value)}
+                placeholder="Minimum 8 characters"
+                className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-mono"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#343D48]">
+              <button
+                type="button"
+                disabled={isProvisioningCaptain}
+                onClick={() => setProvisioningTeam(null)}
+                className="px-4 py-2 rounded-lg bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isProvisioningCaptain}
+                className="px-5 py-2 rounded-lg bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] text-sm font-bold transition-colors flex items-center gap-2 disabled:opacity-50"
+              >
+                <span className="material-symbols-outlined text-base">verified_user</span>
+                <span>{isProvisioningCaptain ? 'Saving...' : 'Save Captain Login'}</span>
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
     </main>

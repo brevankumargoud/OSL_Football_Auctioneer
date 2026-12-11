@@ -153,6 +153,7 @@ export const auctionService = {
     return await res.json();
   },
 
+
   /**
    * Marks the active lot as UNSOLD and sequentially queues it into the unsold pool.
    * Scoped to the backend API POST /api/lots/:id/unsold.
@@ -184,6 +185,7 @@ export const auctionService = {
 
     return await res.json();
   },
+
 
   /**
    * Records a validated bid on the active lot via backend API POST /api/lots/:id/bid.
@@ -222,6 +224,38 @@ export const auctionService = {
 
     return await res.json();
   },
+
+  /**
+   * Atomically reverses the most recently recorded bid on the active lot via POST /api/lots/:id/undo-bid.
+   */
+  async undoLastBid(lotId: string): Promise<{ status: string; result: any }> {
+    if (!lotId) throw new Error('lotId is required to undo last bid.');
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+
+    const session = await authService.getSession();
+    const token = session?.access_token || (session as any)?.accessToken;
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    } else {
+      throw new Error('Administrator authentication required to undo bids.');
+    }
+
+    const res = await fetch(`/api/lots/${encodeURIComponent(lotId)}/undo-bid`, {
+      method: 'POST',
+      headers,
+    });
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to undo last bid: HTTP ${res.status}`);
+    }
+
+    return await res.json();
+  },
+
 
   /**
    * Retrieves settled auction history and the authoritative FIFO unsold queue.
@@ -335,6 +369,7 @@ export const auctionService = {
     return await res.json();
   },
 
+
   async updatePlayer(
     playerId: string,
     payload: Partial<{
@@ -366,6 +401,7 @@ export const auctionService = {
     return await res.json();
   },
 
+
   async deletePlayer(playerId: string): Promise<any> {
     const session = await authService.getSession();
     const token = session?.access_token;
@@ -384,6 +420,7 @@ export const auctionService = {
     }
     return await res.json();
   },
+
 
   async getPoolConfigurations(sessionId: string): Promise<DbPoolConfiguration[]> {
     if (!sessionId) throw new Error('sessionId is required to query pool configurations.');
@@ -450,6 +487,7 @@ export const auctionService = {
     return (data.session as DbAuctionSession) || null;
   },
 
+
   async pauseSession(sessionId: string): Promise<DbAuctionSession | null> {
     const session = await authService.getSession();
     const token = session?.access_token;
@@ -470,6 +508,7 @@ export const auctionService = {
     return (data.session as DbAuctionSession) || null;
   },
 
+
   async resumeSession(sessionId: string): Promise<DbAuctionSession | null> {
     const session = await authService.getSession();
     const token = session?.access_token;
@@ -489,6 +528,7 @@ export const auctionService = {
     const data = await res.json();
     return (data.session as DbAuctionSession) || null;
   },
+
 
   async transitionStage(
     sessionId: string,
@@ -514,7 +554,13 @@ export const auctionService = {
     return (data.session as DbAuctionSession) || null;
   },
 
-  async getSetupSettings(): Promise<{ initialPursePerTeam: number }> {
+
+  async getSetupSettings(): Promise<{
+    initialPursePerTeam: number;
+    minSquadSize: number;
+    minPoolAPlayers: number | null;
+    minPoolBPlayers: number;
+  }> {
     const res = await fetch('/api/setup/settings', {
       method: 'GET',
       headers: { 'Content-Type': 'application/json' },
@@ -523,8 +569,14 @@ export const auctionService = {
       const errBody = await res.json().catch(() => ({}));
       throw new Error(errBody.error || `Failed to fetch setup settings: HTTP ${res.status}`);
     }
-    return (await res.json()) as { initialPursePerTeam: number };
+    return (await res.json()) as {
+      initialPursePerTeam: number;
+      minSquadSize: number;
+      minPoolAPlayers: number | null;
+      minPoolBPlayers: number;
+    };
   },
+
 
   async updateSetupSettings(
     initialPursePerTeam: number
@@ -549,6 +601,74 @@ export const auctionService = {
     }
     return (await res.json()) as { initialPursePerTeam: number };
   },
+
+  async updateSquadComposition(
+    sessionId: string,
+    payload: {
+      minSquadSize: number;
+      minPoolAPlayers: number | null;
+      minPoolBPlayers: number;
+    }
+  ): Promise<DbAuctionSession | null> {
+    if (!sessionId) throw new Error('sessionId is required to update squad composition.');
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/squad-composition`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        errBody.error || `Failed to update squad composition settings: HTTP ${res.status}`
+      );
+    }
+    const data = await res.json();
+    return (data.session as DbAuctionSession) || null;
+  },
+
+  async updateSetupSquadComposition(payload: {
+    minSquadSize: number;
+    minPoolAPlayers: number | null;
+    minPoolBPlayers: number;
+  }): Promise<{
+    minSquadSize: number;
+    minPoolAPlayers: number | null;
+    minPoolBPlayers: number;
+  }> {
+    const session = await authService.getSession();
+    const token = session?.access_token;
+    if (!token) throw new Error('Administrator authentication required.');
+
+    const res = await fetch('/api/setup/squad-composition', {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(
+        errBody.error || `Failed to save setup squad composition settings: HTTP ${res.status}`
+      );
+    }
+    const data = await res.json();
+    return data.squadComposition as {
+      minSquadSize: number;
+      minPoolAPlayers: number | null;
+      minPoolBPlayers: number;
+    };
+  },
+
+
 
   async addRetainedPlayer(
     teamId: string,
@@ -578,6 +698,7 @@ export const auctionService = {
     }
     return await res.json();
   },
+
 
   async removeRetainedPlayer(
     teamId: string,
@@ -609,6 +730,7 @@ export const auctionService = {
     return await res.json();
   },
 
+
   async stopSession(sessionId: string): Promise<DbAuctionSession | null> {
     const session = await authService.getSession();
     const token = session?.access_token;
@@ -628,6 +750,7 @@ export const auctionService = {
     const data = await res.json();
     return (data.session as DbAuctionSession) || null;
   },
+
 
   async createAndStartNewSession(payload?: {
     title?: string;
@@ -655,6 +778,7 @@ export const auctionService = {
     return (data.session as DbAuctionSession) || null;
   },
 
+
   async emergencyRemoveStagedPlayers(): Promise<{
     deletedCount: number;
     preservedProtectedCount: number;
@@ -679,6 +803,7 @@ export const auctionService = {
     }
     return await res.json();
   },
+
 
   async resetEntireAuctionData(): Promise<{
     freshSessionId: string;

@@ -3,13 +3,13 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 
 export const LoginPage: React.FC = () => {
-  const { status, user, isAdmin, isConfigured, signIn } = useAuth();
+  const { status, user, isAdmin, isCaptain, isConfigured, signIn } = useAuth();
   const navigate = useNavigate();
   const location = useLocation();
 
-  // Redirect destination: original protected route or default to /live
+  // Redirect destination for administrators: original protected route or default to /live
   const from = (location.state as any)?.from?.pathname;
-  const targetDestination = from && from !== '/login' ? from : '/live';
+  const adminTargetDestination = from && from !== '/login' ? from : '/live';
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -19,18 +19,20 @@ export const LoginPage: React.FC = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [imgLoaded, setImgLoaded] = useState(false);
 
-  // If already authenticated as an administrator, immediately route to destination
+  // If already authenticated, route immediately based on role
   useEffect(() => {
     if (status === 'authenticated_admin' && user && isAdmin) {
-      navigate(targetDestination, { replace: true });
+      navigate(adminTargetDestination, { replace: true });
+    } else if (status === 'authenticated_captain' && user && isCaptain) {
+      navigate('/teams', { replace: true });
     }
-  }, [status, user, isAdmin, navigate, targetDestination]);
+  }, [status, user, isAdmin, isCaptain, navigate, adminTargetDestination]);
 
   const validateForm = (): boolean => {
     const errors: { email?: string; password?: string } = {};
 
     if (!email.trim()) {
-      errors.email = 'Administrator email is required.';
+      errors.email = 'Account email is required.';
     } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
       errors.email = 'Please provide a valid email address.';
     }
@@ -58,15 +60,17 @@ export const LoginPage: React.FC = () => {
     setIsSubmitting(false);
 
     if (!result.success) {
-      setErrorMessage(result.error || 'Invalid administrator credentials. Please try again.');
+      setErrorMessage(result.error || 'Invalid credentials. Please try again.');
       return;
     }
 
     if (result.isAdmin) {
-      navigate(targetDestination, { replace: true });
+      navigate(adminTargetDestination, { replace: true });
+    } else if (result.isCaptain) {
+      navigate('/teams', { replace: true });
     } else {
       setErrorMessage(
-        'Identity authenticated, but administrator authorization was denied. Your account is not registered in app_admin_users.'
+        'Identity authenticated, but this account is not authorized as an administrator or team captain.'
       );
     }
   };

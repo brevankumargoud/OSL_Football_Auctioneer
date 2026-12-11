@@ -1,5 +1,5 @@
 import { createClient, SupabaseClient, Session } from '@supabase/supabase-js';
-import { AuthSession } from '../types/auth';
+import { AuthSession, CaptainProfile } from '../types/auth';
 
 export const LEGACY_STORAGE_KEY = 'osl_auth_session';
 
@@ -199,6 +199,49 @@ export const authService = {
   },
 
   /**
+   * Authoritative captain profile verification via get_my_captain_profile() RPC
+   * (with RLS-protected app_captain_users fallback).
+   */
+  async verifyCaptainStatus(userId: string): Promise<CaptainProfile | null> {
+    if (!isSupabaseConfigured()) return null;
+
+    try {
+      const { data: rpcResult, error: rpcError } = await supabase.rpc('get_my_captain_profile');
+      if (!rpcError && rpcResult && rpcResult.is_captain === true && rpcResult.team_id) {
+        return {
+          userId: String(rpcResult.user_id || userId),
+          teamId: String(rpcResult.team_id),
+          teamName: String(rpcResult.team_name || ''),
+          captainName: String(rpcResult.captain_name || ''),
+          email: String(rpcResult.email || ''),
+        };
+      }
+
+      const { data: capRows, error: tableError } = await supabase
+        .from('app_captain_users')
+        .select('user_id, team_id, email, captain_name, team:teams(name)')
+        .eq('user_id', userId)
+        .limit(1);
+
+      if (!tableError && Array.isArray(capRows) && capRows.length > 0) {
+        const row: any = capRows[0];
+        return {
+          userId: String(row.user_id),
+          teamId: String(row.team_id),
+          teamName: String(row.team?.name || ''),
+          captainName: String(row.captain_name || ''),
+          email: String(row.email || ''),
+        };
+      }
+
+      return null;
+    } catch (err) {
+      console.error('Failed to verify captain status against database:', err);
+      return null;
+    }
+  },
+
+  /**
    * Sign in using the official Supabase SDK signInWithPassword method
    */
   async signInWithPassword(
@@ -208,6 +251,7 @@ export const authService = {
     session: AuthSession | null;
     rawSession: Session | null;
     isAdmin: boolean;
+    captainProfile: CaptainProfile | null;
     error: string | null;
   }> {
     if (!isSupabaseConfigured()) {
@@ -215,6 +259,7 @@ export const authService = {
         session: null,
         rawSession: null,
         isAdmin: false,
+        captainProfile: null,
         error:
           'Supabase credentials are not configured. Please define VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY in your environment (.env file).',
       };
@@ -231,6 +276,7 @@ export const authService = {
           session: null,
           rawSession: null,
           isAdmin: false,
+          captainProfile: null,
           error: error.message || 'Authentication failed. Please verify your credentials.',
         };
       }
@@ -240,19 +286,22 @@ export const authService = {
           session: null,
           rawSession: null,
           isAdmin: false,
+          captainProfile: null,
           error: 'Authentication did not return an active session.',
         };
       }
 
       const mappedSession = mapSupabaseSession(data.session);
 
-      // Verify authoritative database administrator status
+      // Verify authoritative database administrator status first, then captain status
       const isAdmin = await this.verifyAdminStatus(data.user.id);
+      const captainProfile = isAdmin ? null : await this.verifyCaptainStatus(data.user.id);
 
       return {
         session: mappedSession,
         rawSession: data.session,
         isAdmin,
+        captainProfile,
         error: null,
       };
     } catch (err: any) {
@@ -260,6 +309,7 @@ export const authService = {
         session: null,
         rawSession: null,
         isAdmin: false,
+        captainProfile: null,
         error:
           err.message ||
           'Network connection error. Unable to reach Supabase authentication server.',
