@@ -21,7 +21,12 @@ import {
   handleUpdateTeam,
   handleAddRetainedPlayer,
   handleRemoveRetainedPlayer,
+  handleUploadCaptainPhoto,
 } from './routes/teamRoutes.ts';
+import {
+  handleGetCaptains,
+  handleProvisionCaptain,
+} from './routes/captainRoutes.ts';
 import {
   handleDrawNextPlayer,
   handleGetActiveLot,
@@ -335,6 +340,41 @@ export async function handleApiRequest(
         sessionId,
         authHeader
       );
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 12d. Upload Captain Photo route: POST /api/teams/:id/captain-photo (Admin Protected)
+    const captainPhotoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/captain-photo$/);
+    if (captainPhotoMatch && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req, 8 * 1024 * 1024);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUploadCaptainPhoto(captainPhotoMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 12e. Admin Captain Account Management routes: GET /api/admin/captains, POST /api/admin/captains
+    if (pathname === '/api/admin/captains' && method === 'GET') {
+      const result = await handleGetCaptains(authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (pathname === '/api/admin/captains' && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleProvisionCaptain(body, authHeader);
       reply(result.status, result.body);
       return;
     }

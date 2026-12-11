@@ -462,3 +462,144 @@ export async function handleRemoveRetainedPlayer(
     };
   }
 }
+
+const ALLOWED_CAPTAIN_PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_CAPTAIN_PHOTO_BYTES = 5 * 1024 * 1024;
+
+export function validateCaptainPhotoBuffer(
+  buffer: Buffer,
+  contentType: string
+): { valid: boolean; ext?: string; error?: string } {
+  if (!ALLOWED_CAPTAIN_PHOTO_TYPES.has(contentType)) {
+    return {
+      valid: false,
+      error: 'Unsupported image format. Only JPEG, PNG, and WebP images are allowed.',
+    };
+  }
+
+  if (!buffer || buffer.length === 0) {
+    return { valid: false, error: 'Uploaded image file is empty.' };
+  }
+
+  if (buffer.length > MAX_CAPTAIN_PHOTO_BYTES) {
+    return { valid: false, error: 'Image file size exceeds the 5 MB maximum limit.' };
+  }
+
+  const isJpeg =
+    buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isPng =
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47;
+  const isWebp =
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+
+  if (contentType === 'image/jpeg' && isJpeg) return { valid: true, ext: 'jpg' };
+  if (contentType === 'image/png' && isPng) return { valid: true, ext: 'png' };
+  if (contentType === 'image/webp' && isWebp) return { valid: true, ext: 'webp' };
+
+  return {
+    valid: false,
+    error: 'File contents do not match the declared image format.',
+  };
+}
+
+/**
+ * POST /api/teams/:id/captain-photo
+ * Administrator-only server-validated captain photograph upload.
+ */
+export async function handleUploadCaptainPhoto(
+  teamId: string,
+  rawBody: any,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required to manage captain photographs.' },
+    };
+  }
+  if (!uuidRegex.test(teamId)) {
+    return { status: 400, body: { error: 'Invalid teamId (valid UUID required).' } };
+  }
+
+  const contentType = typeof rawBody?.contentType === 'string' ? rawBody.contentType.trim() : '';
+  const base64Data = typeof rawBody?.base64Data === 'string' ? rawBody.base64Data.trim() : '';
+
+  if (!base64Data) {
+    return { status: 400, body: { error: 'Image payload is required.' } };
+  }
+
+  const cleanedBase64 = base64Data.replace(/^data:[^;]+;base64,/, '');
+  const buffer = Buffer.from(cleanedBase64, 'base64');
+  const validation = validateCaptainPhotoBuffer(buffer, contentType);
+  if (!validation.valid || !validation.ext) {
+    return { status: 400, body: { error: validation.error || 'Invalid image file.' } };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const objectPath = `captains/${teamId}/${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}.${validation.ext}`;
+
+    const { error: uploadErr } = await client.storage
+      .from('player-photos')
+      .upload(objectPath, buffer, {
+        cacheControl: '3600',
+        upsert: false,
+        contentType,
+      });
+
+    if (uploadErr) {
+      return {
+        status: 400,
+        body: { error: uploadErr.message || 'Failed to upload captain photograph to storage.' },
+      };
+    }
+
+    const { data: rpcData, error: rpcErr } = await client.rpc('osl_update_team_captain_photo', {
+      p_team_id: teamId,
+      p_captain_photo_path: objectPath,
+    });
+
+    if (rpcErr) {
+      await client.storage.from('player-photos').remove([objectPath]).catch(() => {});
+      return {
+        status: 400,
+        body: { error: rpcErr.message || 'Failed to save captain photograph reference.' },
+      };
+    }
+
+    const oldPath = rpcData?.old_photo_path;
+    if (oldPath && typeof oldPath === 'string' && oldPath !== objectPath) {
+      await client.storage.from('player-photos').remove([oldPath]).catch(() => {});
+    }
+
+    const { data: publicUrlData } = client.storage.from('player-photos').getPublicUrl(objectPath);
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        captainPhotoPath: objectPath,
+        captainPhotoUrl: publicUrlData?.publicUrl || null,
+      },
+    };
+  } catch (err: any) {
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error uploading captain photograph.' },
+    };
+  }
+}

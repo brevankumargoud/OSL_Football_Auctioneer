@@ -24,6 +24,7 @@ export interface DbTeam {
   short_code: string;
   captain_name: string;
   captain_role: PlayerRole;
+  captain_photo_path?: string | null;
   initial_purse: number;
   created_at: string;
   updated_at: string;
@@ -118,6 +119,7 @@ export interface DbTeamPurseBalance {
   remaining_purse: number;
   squad_count: number;
   is_purse_valid: boolean;
+  captain_photo_path?: string | null;
 }
 
 export interface DbSquadMember {

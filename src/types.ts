@@ -41,6 +41,8 @@ export interface Team {
   shortCode: string;
   captainName: string;
   captainRole: PlayerRole;
+  captainPhotoPath?: string | null;
+  captainPhotoUrl?: string;
   initialPurse: number;
   spentPurse: number;
   remainingPurse: number;

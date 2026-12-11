@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { useAuction } from '../context/AuctionContext';
+import { useAuth } from '../context/AuthContext';
 import { Player, PlayerRole } from '../types';
 import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
 import { uploadPlayerPhoto, deletePlayerPhoto } from '../lib/storageService';
@@ -7,7 +8,54 @@ import { Modal } from '../components/Modal';
 import { PlayerPhotoField } from '../components/PlayerPhotoField';
 import { PlayerDossierModal } from '../components/PlayerDossierModal';
 
+const CaptainAvatar: React.FC<{
+  photoUrl?: string;
+  name: string;
+  sizeClass?: string;
+}> = ({ photoUrl, name, sizeClass = 'w-9 h-9' }) => {
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [photoUrl]);
+
+  const initials = name
+    .split(' ')
+    .map((n) => n[0])
+    .join('')
+    .slice(0, 2)
+    .toUpperCase();
+
+  if (photoUrl && !failed) {
+    return (
+      <img
+        src={photoUrl}
+        alt={name}
+        onError={() => setFailed(true)}
+        className={`${sizeClass} rounded-full object-cover object-top border border-accent-lime/50 bg-background shrink-0`}
+      />
+    );
+  }
+
+  return (
+    <div
+      className={`${sizeClass} rounded-full bg-background border border-accent-lime/40 flex items-center justify-center font-headline text-xs font-bold text-accent-lime shrink-0`}
+    >
+      {initials}
+    </div>
+  );
+};
+
 export const TeamsSquads: React.FC = () => {
+  const { isAdmin, isCaptain, captainProfile } = useAuth();
+  const [successToast, setSuccessToast] = useState<string | null>(null);
+  const showSuccess = (msg: string) => {
+    setSuccessToast(msg);
+    setTimeout(() => setSuccessToast(null), 3500);
+  };
+  const showError = (err: any, fallback: string) => {
+    setRetainedError(err?.message || fallback);
+  };
   const {
     state,
     allSquadMembersForTeam,
@@ -23,7 +71,7 @@ export const TeamsSquads: React.FC = () => {
   const [removingRetained, setRemovingRetained] = useState<Player | null>(null);
   const [isRemovingRetained, setIsRemovingRetained] = useState<boolean>(false);
 
-  // Retained player modal state
+  // Retained player modal state (admin-only)
   const [showRetainedModal, setShowRetainedModal] = useState<boolean>(false);
   const [retainedName, setRetainedName] = useState<string>('');
   const [retainedRole, setRetainedRole] = useState<PlayerRole>('Forward');
@@ -31,7 +79,6 @@ export const TeamsSquads: React.FC = () => {
   const [retainedPhotoPreview, setRetainedPhotoPreview] = useState<string | null>(null);
   const [isSavingRetained, setIsSavingRetained] = useState<boolean>(false);
   const [retainedError, setRetainedError] = useState<string | null>(null);
-  const [successToast, setSuccessToast] = useState<string | null>(null);
 
   const handleOpenRetainedModal = () => {
     setRetainedName('');
@@ -71,8 +118,7 @@ export const TeamsSquads: React.FC = () => {
       });
 
       setShowRetainedModal(false);
-      setSuccessToast(`Retained player "${retainedName.trim()}" added to ${selectedTeam.name}!`);
-      setTimeout(() => setSuccessToast(null), 3500);
+      showSuccess(`Retained player "${retainedName.trim()}" added to ${selectedTeam.name}!`);
     } catch (err: any) {
       if (uploadedPath) {
         await deletePlayerPhoto(uploadedPath);
@@ -89,25 +135,28 @@ export const TeamsSquads: React.FC = () => {
     setRetainedError(null);
     try {
       await removeRetainedPlayer(selectedTeam.id, removingRetained.id);
-      setSuccessToast(`Removed "${removingRetained.name}" from ${selectedTeam.name}.`);
-      setTimeout(() => setSuccessToast(null), 3500);
+      showSuccess(`Removed "${removingRetained.name}" from ${selectedTeam.name}.`);
       setRemovingRetained(null);
     } catch (err: any) {
-      setRetainedError(err.message || 'Failed to remove retained player.');
+      showError(err, 'Failed to remove retained player.');
       setRemovingRetained(null);
     } finally {
       setIsRemovingRetained(false);
     }
   };
 
-  // Automatically select the first database team UUID once teams load from database
+  // Automatically select the captain's team (for captains) or first team once teams load
   useEffect(() => {
     if (state.teams.length > 0) {
       if (!selectedTeamId || !state.teams.some((t) => t.id === selectedTeamId)) {
-        setSelectedTeamId(state.teams[0].id);
+        const preferredTeam =
+          isCaptain && captainProfile?.teamId
+            ? state.teams.find((t) => t.id === captainProfile.teamId)
+            : null;
+        setSelectedTeamId(preferredTeam?.id || state.teams[0].id);
       }
     }
-  }, [state.teams, selectedTeamId]);
+  }, [state.teams, selectedTeamId, isCaptain, captainProfile?.teamId]);
 
   const selectedTeam =
     state.teams.find((t) => t.id === selectedTeamId) || state.teams[0];
@@ -215,14 +264,12 @@ export const TeamsSquads: React.FC = () => {
 
   return (
     <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-12 space-y-8">
-      {/* Toast Feedback */}
       {successToast && (
         <div className="fixed top-20 right-6 z-50 bg-[#C7F36B] text-[#101418] px-4 py-2.5 rounded-lg shadow-xl font-mono text-sm font-bold flex items-center gap-2 animate-bounce">
           <span className="material-symbols-outlined text-lg">check_circle</span>
           <span>{successToast}</span>
         </div>
       )}
-
       {/* 2. TITLE & CONCISE OVERVIEW */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-border-slate/40 pb-4">
         <div className="space-y-1">
@@ -270,8 +317,13 @@ export const TeamsSquads: React.FC = () => {
                   </h3>
                   {isSelected && <span className="w-2 h-2 rounded-full bg-accent-lime animate-pulse"></span>}
                 </div>
-                <div className="mb-2 font-mono text-[11px] text-text-muted flex items-center justify-between">
-                  <span>Capt: {team.captainName}</span>
+                <div className="mb-2.5 font-mono text-[11px] text-text-muted flex items-center gap-2">
+                  <CaptainAvatar
+                    photoUrl={team.captainPhotoUrl}
+                    name={team.captainName}
+                    sizeClass="w-7 h-7"
+                  />
+                  <span className="truncate">Capt: {team.captainName}</span>
                 </div>
                 <div className="space-y-1.5 font-mono text-xs">
                   <div className="flex justify-between text-text-muted">
@@ -323,7 +375,7 @@ export const TeamsSquads: React.FC = () => {
               </span>
             </div>
             <p className="text-text-muted text-sm mt-0.5">
-              Official squad roster • Click any player row to view profile card &amp; bid log
+              Captain: <span className="text-text-warm font-medium">{selectedTeam.captainName}</span> • Click any player row to view profile card &amp; bid log
             </p>
           </div>
 
@@ -355,14 +407,16 @@ export const TeamsSquads: React.FC = () => {
                 </span>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={handleOpenRetainedModal}
-              className="px-4 py-2.5 rounded-lg bg-accent-lime hover:bg-lime-dim text-background font-headline text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow transition-colors shrink-0 whitespace-nowrap sm:self-stretch"
-            >
-              <span className="material-symbols-outlined text-[18px]">person_add</span>
-              <span>Add Retained Player</span>
-            </button>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={handleOpenRetainedModal}
+                className="px-4 py-2.5 rounded-lg bg-accent-lime hover:bg-lime-dim text-background font-headline text-sm font-bold uppercase tracking-wider flex items-center justify-center gap-1.5 shadow transition-colors shrink-0 whitespace-nowrap sm:self-stretch"
+              >
+                <span className="material-symbols-outlined text-[18px]">person_add</span>
+                <span>Add Retained Player</span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -474,17 +528,19 @@ export const TeamsSquads: React.FC = () => {
                           <span className="inline-block px-2 py-0.5 rounded text-xs font-semibold bg-card-slate-light text-text-muted border border-border-slate">
                             RETAINED (₹0)
                           </span>
-                          <button
-                            type="button"
-                            title={`Remove retained player ${member.name}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setRemovingRetained(member);
-                            }}
-                            className="p-1 rounded bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 transition-colors"
-                          >
-                            <span className="material-symbols-outlined text-[16px]">delete</span>
-                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              title={`Remove retained player ${member.name}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRemovingRetained(member);
+                              }}
+                              className="p-1 rounded bg-red-500/10 hover:bg-red-500/20 border border-red-500/30 text-red-400 transition-colors"
+                            >
+                              <span className="material-symbols-outlined text-[16px]">delete</span>
+                            </button>
+                          )}
                         </div>
                       ) : (
                         <span className="font-semibold text-text-warm group-hover:text-accent-lime transition-colors">

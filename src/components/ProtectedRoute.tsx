@@ -1,18 +1,22 @@
 import React from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import type { AuthRole } from '../types/auth';
 
 interface ProtectedRouteProps {
   children: React.ReactElement;
   requireAdmin?: boolean;
+  allowedRoles?: AuthRole[];
 }
 
 export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
   children,
   requireAdmin = true,
+  allowedRoles,
 }) => {
-  const { status, user, isAdmin, signOut } = useAuth();
+  const { status, user, isAdmin, isCaptain, signOut } = useAuth();
   const location = useLocation();
+  const permittedRoles: AuthRole[] = allowedRoles ?? (requireAdmin ? ['admin'] : ['admin', 'captain']);
 
   // Neutral loading state during initialization, token refresh, or auth verification
   if (status === 'loading') {
@@ -30,7 +34,7 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
             OSL AUCTION ENGINE
           </span>
           <span className="font-mono text-xs text-on-surface-muted uppercase tracking-wider">
-            Verifying Administrator Authorization...
+            Verifying Account Authorization...
           </span>
         </div>
       </div>
@@ -42,8 +46,21 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
-  // Authenticated user but lacks administrator privileges in app_admin_users
-  if ((requireAdmin && !isAdmin) || status === 'authenticated_non_admin') {
+  // Authenticated captain attempting to access an admin-only route -> redirect to /teams
+  if (status === 'authenticated_captain' && isCaptain) {
+    if (!permittedRoles.includes('captain')) {
+      return <Navigate to="/teams" replace />;
+    }
+    return children;
+  }
+
+  // Authenticated administrator -> allow if admin role is permitted
+  if (status === 'authenticated_admin' && isAdmin && permittedRoles.includes('admin')) {
+    return children;
+  }
+
+  // Authenticated user lacking required role privileges
+  if (!isAdmin || status === 'authenticated_non_admin') {
     return (
       <div className="min-h-screen bg-[#101418] text-[#F4F5F0] flex flex-col items-center justify-center px-4 py-12">
         <div className="bg-surface-card border border-red-500/40 rounded-2xl p-8 max-w-xl w-full shadow-2xl text-center flex flex-col items-center">

@@ -43,6 +43,8 @@ export function mapBalanceToTeam(balance: DbTeamPurseBalance): Team {
     shortCode: balance.short_code,
     captainName: balance.captain_name,
     captainRole: balance.captain_role,
+    captainPhotoPath: balance.captain_photo_path || null,
+    captainPhotoUrl: resolvePlayerPhotoUrl(balance.captain_photo_path, null),
     initialPurse: Number(balance.initial_purse),
     spentPurse: Number(balance.spent_purse),
     remainingPurse: Number(balance.remaining_purse),
@@ -223,5 +225,100 @@ export const teamService = {
       console.error('[teamService.updateTeamInDatabase] Error:', err);
       return { success: false, error: err.message || 'Network error reaching backend API.' };
     }
+  },
+
+  async uploadCaptainPhoto(
+    teamId: string,
+    file: File
+  ): Promise<{ captainPhotoPath: string; captainPhotoUrl: string | null }> {
+    const headers = await getAuthHeaders();
+    if (!headers['Authorization']) {
+      throw new Error('Administrator authentication required.');
+    }
+
+    const base64Data = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        resolve(result);
+      };
+      reader.onerror = () => reject(new Error('Failed to read selected image file.'));
+      reader.readAsDataURL(file);
+    });
+
+    const res = await fetch(
+      `${API_BASE_URL}/api/teams/${encodeURIComponent(teamId)}/captain-photo`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          fileName: file.name,
+          contentType: file.type,
+          base64Data,
+        }),
+      }
+    );
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to upload captain photo: HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    return {
+      captainPhotoPath: data.captainPhotoPath,
+      captainPhotoUrl: data.captainPhotoUrl || null,
+    };
+  },
+
+  async getAdminCaptains(): Promise<{
+    captains: Array<{
+      teamId: string;
+      teamName: string;
+      shortCode: string;
+      captainName: string;
+      captainPhotoPath: string | null;
+      provisioned: boolean;
+      userId: string | null;
+      email: string | null;
+      grantedAt: string | null;
+    }>;
+    provisioningEnabled: boolean;
+  }> {
+    const headers = await getAuthHeaders();
+    const res = await fetch(`${API_BASE_URL}/api/admin/captains`, {
+      method: 'GET',
+      headers,
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to fetch captain accounts: HTTP ${res.status}`);
+    }
+    return await res.json();
+  },
+
+  async provisionCaptain(payload: {
+    teamId: string;
+    email: string;
+    password: string;
+  }): Promise<{
+    userId: string;
+    teamId: string;
+    teamName: string;
+    captainName: string;
+    email: string;
+  }> {
+    const headers = await getAuthHeaders();
+    const res = await fetch(`${API_BASE_URL}/api/admin/captains`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to provision captain account: HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    return data.captain;
   },
 };

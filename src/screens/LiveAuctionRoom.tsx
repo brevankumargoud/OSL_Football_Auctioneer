@@ -853,8 +853,20 @@ export const LiveAuctionRoom: React.FC = () => {
                         } ${currentLot && elig500 && !elig500.isEligible ? 'opacity-80' : ''}`}
                       >
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-col min-w-0">
-                            <div className="flex items-center gap-2 flex-wrap">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            {team.captainPhotoUrl ? (
+                              <img
+                                src={team.captainPhotoUrl}
+                                alt={team.captainName}
+                                className="w-9 h-9 rounded-full object-cover object-top border border-lime-accent/40 bg-surface-card shrink-0"
+                              />
+                            ) : (
+                              <div className="w-9 h-9 rounded-full bg-surface-card border border-border-subtle flex items-center justify-center font-heading text-xs font-bold text-lime-accent shrink-0">
+                                {team.captainName.slice(0, 2).toUpperCase()}
+                              </div>
+                            )}
+                            <div className="flex flex-col min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
                               <span
                                 className={`font-heading text-lg font-bold uppercase ${
                                   isSelected ? 'text-lime-accent' : 'text-text-warm'
@@ -890,6 +902,7 @@ export const LiveAuctionRoom: React.FC = () => {
                                 </span>
                               )}
                             </div>
+                          </div>
                           </div>
 
                           <div

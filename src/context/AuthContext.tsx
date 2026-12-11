@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-import { AuthSession, AuthStatus, AuthUser, LoginResult } from '../types/auth';
+import { AuthSession, AuthStatus, AuthUser, CaptainProfile, LoginResult } from '../types/auth';
 import { supabase, authService, mapSupabaseSession } from '../lib/supabaseClient';
 import { Session, AuthChangeEvent } from '@supabase/supabase-js';
 
@@ -8,6 +8,8 @@ interface AuthContextType {
   user: AuthUser | null;
   session: AuthSession | null;
   isAdmin: boolean;
+  isCaptain: boolean;
+  captainProfile: CaptainProfile | null;
   isLoading: boolean;
   error: string | null;
   isConfigured: boolean;
@@ -23,11 +25,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [session, setSession] = useState<AuthSession | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [isAdmin, setIsAdmin] = useState<boolean>(false);
+  const [captainProfile, setCaptainProfile] = useState<CaptainProfile | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const isConfigured = authService.isConfigured();
   const requestIdRef = useRef<number>(0);
-  const adminCacheRef = useRef<{ userId: string; isAdmin: boolean } | null>(null);
+  const roleCacheRef = useRef<{
+    userId: string;
+    isAdmin: boolean;
+    captainProfile: CaptainProfile | null;
+  } | null>(null);
 
   /**
    * Core handler for applying a Supabase Session to React state.
@@ -43,10 +50,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (!supabaseSession || !supabaseSession.user) {
         if (currentReqId === requestIdRef.current) {
-          adminCacheRef.current = null;
+          roleCacheRef.current = null;
           setSession(null);
           setUser(null);
           setIsAdmin(false);
+          setCaptainProfile(null);
           setStatus('unauthenticated');
         }
         return false;
@@ -60,48 +68,58 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(mapped.user);
       }
 
-      // Check if we can reuse cached admin verification (e.g. on silent token refresh)
       if (
-        event === 'TOKEN_REFRESHED' &&
-        adminCacheRef.current &&
-        adminCacheRef.current.userId === userId
+        (event === 'TOKEN_REFRESHED' || event !== 'USER_UPDATED') &&
+        roleCacheRef.current &&
+        roleCacheRef.current.userId === userId
       ) {
-        const cachedAdmin = adminCacheRef.current.isAdmin;
+        const cached = roleCacheRef.current;
         if (currentReqId === requestIdRef.current) {
-          setIsAdmin(cachedAdmin);
-          setStatus(cachedAdmin ? 'authenticated_admin' : 'authenticated_non_admin');
+          setIsAdmin(cached.isAdmin);
+          setCaptainProfile(cached.captainProfile);
+          setStatus(
+            cached.isAdmin
+              ? 'authenticated_admin'
+              : cached.captainProfile
+              ? 'authenticated_captain'
+              : 'authenticated_non_admin'
+          );
         }
-        return cachedAdmin;
+        return cached.isAdmin || Boolean(cached.captainProfile);
       }
 
-      // If user is already cached and this is not a force refresh or user change
-      if (adminCacheRef.current && adminCacheRef.current.userId === userId && event !== 'USER_UPDATED') {
-        const cachedAdmin = adminCacheRef.current.isAdmin;
-        if (currentReqId === requestIdRef.current) {
-          setIsAdmin(cachedAdmin);
-          setStatus(cachedAdmin ? 'authenticated_admin' : 'authenticated_non_admin');
-        }
-        return cachedAdmin;
-      }
-
-      // Authoritative database check via is_auction_admin() RPC or app_admin_users
       try {
         const adminVerified = await authService.verifyAdminStatus(
           userId,
           supabaseSession.access_token
         );
+        const capProfile = adminVerified
+          ? null
+          : await authService.verifyCaptainStatus(userId);
 
         if (currentReqId === requestIdRef.current) {
-          adminCacheRef.current = { userId, isAdmin: adminVerified };
+          roleCacheRef.current = {
+            userId,
+            isAdmin: adminVerified,
+            captainProfile: capProfile,
+          };
           setIsAdmin(adminVerified);
-          setStatus(adminVerified ? 'authenticated_admin' : 'authenticated_non_admin');
+          setCaptainProfile(capProfile);
+          setStatus(
+            adminVerified
+              ? 'authenticated_admin'
+              : capProfile
+              ? 'authenticated_captain'
+              : 'authenticated_non_admin'
+          );
         }
-        return adminVerified;
+        return adminVerified || Boolean(capProfile);
       } catch (err: any) {
         if (currentReqId === requestIdRef.current) {
           setIsAdmin(false);
+          setCaptainProfile(null);
           setStatus('error');
-          setError(err?.message || 'Failed to verify administrative authorization.');
+          setError(err?.message || 'Failed to verify user authorization.');
         }
         return false;
       }
@@ -145,10 +163,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!isMounted) return;
 
       if (event === 'SIGNED_OUT') {
-        adminCacheRef.current = null;
+        roleCacheRef.current = null;
         setSession(null);
         setUser(null);
         setIsAdmin(false);
+        setCaptainProfile(null);
         setError(null);
         setStatus('unauthenticated');
         return;
@@ -185,12 +204,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (res.session && res.rawSession) {
-      adminCacheRef.current = { userId: res.session.user.id, isAdmin: res.isAdmin };
+      roleCacheRef.current = {
+        userId: res.session.user.id,
+        isAdmin: res.isAdmin,
+        captainProfile: res.captainProfile,
+      };
       setSession(res.session);
       setUser(res.session.user);
       setIsAdmin(res.isAdmin);
-      setStatus(res.isAdmin ? 'authenticated_admin' : 'authenticated_non_admin');
-      return { success: true, isAdmin: res.isAdmin };
+      setCaptainProfile(res.captainProfile);
+      setStatus(
+        res.isAdmin
+          ? 'authenticated_admin'
+          : res.captainProfile
+          ? 'authenticated_captain'
+          : 'authenticated_non_admin'
+      );
+      return {
+        success: true,
+        isAdmin: res.isAdmin,
+        isCaptain: Boolean(res.captainProfile),
+        captainProfile: res.captainProfile,
+      };
     }
 
     setStatus('unauthenticated');
@@ -202,12 +237,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
    */
   const signOut = async () => {
     ++requestIdRef.current;
-    adminCacheRef.current = null;
+    roleCacheRef.current = null;
 
     // Invalidate state immediately to prevent protected content flashes
     setSession(null);
     setUser(null);
     setIsAdmin(false);
+    setCaptainProfile(null);
     setError(null);
     setStatus('unauthenticated');
 
@@ -215,13 +251,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   /**
-   * Force re-verification of the authenticated session and administrative privileges
+   * Force re-verification of the authenticated session and role privileges
    */
   const refreshAuth = useCallback(async () => {
     const currentReqId = ++requestIdRef.current;
     setStatus('loading');
     setError(null);
-    adminCacheRef.current = null;
+    roleCacheRef.current = null;
 
     try {
       const activeSession = await authService.getSession();
@@ -231,6 +267,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setSession(null);
         setUser(null);
         setIsAdmin(false);
+        setCaptainProfile(null);
         setStatus('unauthenticated');
         return;
       }
@@ -239,6 +276,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (err: any) {
       if (currentReqId === requestIdRef.current) {
         setIsAdmin(false);
+        setCaptainProfile(null);
         setStatus('error');
         setError(err?.message || 'Failed to refresh authentication session.');
       }
@@ -252,6 +290,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         session,
         isAdmin,
+        isCaptain: Boolean(captainProfile) && !isAdmin,
+        captainProfile,
         isLoading: status === 'loading',
         error,
         isConfigured,

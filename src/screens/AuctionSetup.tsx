@@ -4,7 +4,11 @@ import { useAuction } from '../context/AuctionContext';
 import { useAuth } from '../context/AuthContext';
 import { Player, PlayerPool, PlayerRole, Team } from '../types';
 import { teamService } from '../lib/teamService';
-import { uploadPlayerPhoto, deletePlayerPhoto } from '../lib/storageService';
+import {
+  uploadPlayerPhoto,
+  deletePlayerPhoto,
+  validatePlayerPhotoFile,
+} from '../lib/storageService';
 import { Modal } from '../components/Modal';
 import { PlayerPhotoField } from '../components/PlayerPhotoField';
 import { sanitizeUserFacingError } from '../utils/errorMessages';
@@ -88,6 +92,82 @@ export const AuctionSetup: React.FC = () => {
   const [editError, setEditError] = useState<string | null>(null);
   const [isSavingTeam, setIsSavingTeam] = useState(false);
   const [successToast, setSuccessToast] = useState<string | null>(null);
+
+  // Captain photograph upload & login provisioning state
+  const [uploadingCaptainTeamId, setUploadingCaptainTeamId] = useState<string | null>(null);
+  const [provisioningTeam, setProvisioningTeam] = useState<Team | null>(null);
+  const [captainEmailInput, setCaptainEmailInput] = useState('');
+  const [captainPasswordInput, setCaptainPasswordInput] = useState('');
+  const [isProvisioningCaptain, setIsProvisioningCaptain] = useState(false);
+  const [captainProvisionError, setCaptainProvisionError] = useState<string | null>(null);
+  const [captainAccounts, setCaptainAccounts] = useState<
+    Record<string, { provisioned: boolean; email: string | null }>
+  >({});
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    teamService
+      .getAdminCaptains()
+      .then((res) => {
+        const map: Record<string, { provisioned: boolean; email: string | null }> = {};
+        for (const c of res.captains || []) {
+          map[c.teamId] = { provisioned: c.provisioned, email: c.email };
+        }
+        setCaptainAccounts(map);
+      })
+      .catch(() => {});
+  }, [isAdmin]);
+
+  const handleCaptainPhotoUpload = async (team: Team, file: File) => {
+    const validationErr = validatePlayerPhotoFile(file);
+    if (validationErr) {
+      setSetupError(validationErr);
+      return;
+    }
+    setUploadingCaptainTeamId(team.id);
+    try {
+      await teamService.uploadCaptainPhoto(team.id, file);
+      await refreshData();
+      showToast(`Captain photograph updated for ${team.captainName} (${team.name})!`);
+    } catch (err: any) {
+      setSetupError(err?.message || 'Failed to upload captain photograph.');
+    } finally {
+      setUploadingCaptainTeamId(null);
+    }
+  };
+
+  const handleOpenProvisionModal = (team: Team) => {
+    const existing = captainAccounts[team.id];
+    setProvisioningTeam(team);
+    setCaptainEmailInput(existing?.email || '');
+    setCaptainPasswordInput('');
+    setCaptainProvisionError(null);
+  };
+
+  const handleSaveCaptainAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!provisioningTeam) return;
+    setCaptainProvisionError(null);
+    setIsProvisioningCaptain(true);
+    try {
+      const saved = await teamService.provisionCaptain({
+        teamId: provisioningTeam.id,
+        email: captainEmailInput.trim(),
+        password: captainPasswordInput,
+      });
+      setCaptainAccounts((prev) => ({
+        ...prev,
+        [provisioningTeam.id]: { provisioned: true, email: saved.email },
+      }));
+      setProvisioningTeam(null);
+      setCaptainPasswordInput('');
+      showToast(`Captain login saved for ${saved.captainName} (${saved.teamName}).`);
+    } catch (err: any) {
+      setCaptainProvisionError(err.message || 'Failed to save captain login.');
+    } finally {
+      setIsProvisioningCaptain(false);
+    }
+  };
 
   // Global Initial Purse Per Team state (always editable; applies to next session without affecting live auction)
   const [globalPurseInput, setGlobalPurseInput] = useState(
@@ -704,21 +784,70 @@ export const AuctionSetup: React.FC = () => {
                     <h3 className="font-display text-xl font-bold uppercase text-[#F4F5F0] leading-tight">
                       {team.name}
                     </h3>
-                    <div className="mt-2.5 flex items-center gap-1.5 bg-[#181E24] px-2 py-1.5 rounded border border-[#343D48]/70">
-                      <span className="material-symbols-outlined text-[16px] text-[#C7F36B]">
-                        verified_user
-                      </span>
-                      <div className="flex flex-col">
+                    <div className="mt-2.5 flex items-center gap-2.5 bg-[#181E24] px-2.5 py-2 rounded border border-[#343D48]/70">
+                      {team.captainPhotoUrl ? (
+                        <img
+                          src={team.captainPhotoUrl}
+                          alt={team.captainName}
+                          className="w-9 h-9 rounded-full object-cover object-top border border-[#C7F36B]/50 shrink-0"
+                        />
+                      ) : (
+                        <div className="w-9 h-9 rounded-full bg-[#101418] border border-[#343D48] flex items-center justify-center font-display text-xs font-bold text-[#C7F36B] shrink-0">
+                          {team.captainName.slice(0, 2).toUpperCase()}
+                        </div>
+                      )}
+                      <div className="flex flex-col min-w-0">
                         <span className="text-[11px] font-mono text-[#8E98A5] uppercase leading-none">
                           Captain
                         </span>
-                        <span className="text-xs font-medium text-[#F4F5F0] leading-tight">
+                        <span className="text-xs font-medium text-[#F4F5F0] leading-tight truncate">
                           {team.captainName}{' '}
                           <span className="text-[#8E98A5] text-[11px]">
                             ({roleAbbr})
                           </span>
                         </span>
                       </div>
+                    </div>
+                    <div className="mt-2 flex items-center gap-1.5">
+                      <label
+                        className={`flex-1 px-2 py-1 rounded bg-[#101418] hover:bg-[#1E252D] border border-[#343D48] hover:border-[#C7F36B]/60 text-[11px] font-mono font-bold text-[#F4F5F0] hover:text-[#C7F36B] transition-colors flex items-center justify-center gap-1 cursor-pointer ${
+                          uploadingCaptainTeamId === team.id ? 'opacity-50 pointer-events-none' : ''
+                        }`}
+                      >
+                        <span className="material-symbols-outlined text-[14px]">photo_camera</span>
+                        <span>
+                          {uploadingCaptainTeamId === team.id
+                            ? 'Uploading...'
+                            : team.captainPhotoUrl
+                            ? 'Replace Photo'
+                            : 'Captain Photo'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) handleCaptainPhotoUpload(team, file);
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => handleOpenProvisionModal(team)}
+                        className="px-2 py-1 rounded bg-[#101418] hover:bg-[#1E252D] border border-[#343D48] hover:border-[#C7F36B]/60 text-[11px] font-mono font-bold text-[#8E98A5] hover:text-[#C7F36B] transition-colors flex items-center gap-1"
+                        title={
+                          captainAccounts[team.id]?.provisioned
+                            ? `Captain login active (${captainAccounts[team.id]?.email})`
+                            : 'Configure captain login credentials'
+                        }
+                      >
+                        <span className="material-symbols-outlined text-[14px]">
+                          {captainAccounts[team.id]?.provisioned ? 'key' : 'person_add'}
+                        </span>
+                        <span>{captainAccounts[team.id]?.provisioned ? 'Account' : 'Login'}</span>
+                      </button>
                     </div>
                   </div>
                   <div>
@@ -1670,6 +1799,96 @@ export const AuctionSetup: React.FC = () => {
               </div>
             </form>
           </div>
+        )}
+      </Modal>
+
+      {/* CAPTAIN ACCOUNT PROVISIONING MODAL */}
+      <Modal
+        isOpen={Boolean(provisioningTeam)}
+        onClose={() => !isProvisioningCaptain && setProvisioningTeam(null)}
+        ariaLabel="Captain Portal Account"
+        maxWidthClass="max-w-md"
+        disableClose={isProvisioningCaptain}
+      >
+        {provisioningTeam && (
+          <form onSubmit={handleSaveCaptainAccount} className="p-5 flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#343D48]">
+              <div>
+                <h3 className="font-display text-xl font-bold uppercase text-[#F4F5F0]">
+                  Captain Portal Account
+                </h3>
+                <p className="font-mono text-xs text-[#C7F36B] mt-0.5">
+                  {provisioningTeam.name} • {provisioningTeam.captainName}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isProvisioningCaptain}
+                onClick={() => setProvisioningTeam(null)}
+                className="text-[#8E98A5] hover:text-white disabled:opacity-50"
+                aria-label="Close modal"
+              >
+                <span className="material-symbols-outlined text-lg">close</span>
+              </button>
+            </div>
+            {captainProvisionError && (
+              <div className="bg-red-500/15 border border-red-500/40 text-red-300 px-3 py-2.5 rounded-lg font-mono text-xs">
+                {captainProvisionError}
+              </div>
+            )}
+            <p className="font-mono text-xs text-[#8E98A5] leading-relaxed">
+              Assign a dedicated login account for <strong className="text-[#F4F5F0]">{provisioningTeam.captainName}</strong>.
+              Captains are permanently bound to <strong className="text-[#C7F36B]">{provisioningTeam.name}</strong> with strict read-only access to the Teams &amp; Squads portal.
+            </p>
+            <div>
+              <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                Captain Email <span className="text-[#C7F36B]">*</span>
+              </label>
+              <input
+                type="email"
+                required
+                value={captainEmailInput}
+                onChange={(e) => setCaptainEmailInput(e.target.value)}
+                placeholder="captain@osl.local"
+                className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                {captainAccounts[provisioningTeam.id]?.provisioned
+                  ? 'New Password (min 8 chars)'
+                  : 'Initial Password (min 8 chars)'}{' '}
+                <span className="text-[#C7F36B]">*</span>
+              </label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={captainPasswordInput}
+                onChange={(e) => setCaptainPasswordInput(e.target.value)}
+                placeholder="Minimum 8 characters"
+                className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-mono"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#343D48]">
+              <button
+                type="button"
+                disabled={isProvisioningCaptain}
+                onClick={() => setProvisioningTeam(null)}
+                className="px-4 py-2 rounded-lg bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] transition-colors disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isProvisioningCaptain}
+                className="px-5 py-2 rounded-lg bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] text-sm font-bold transition-colors flex items-center gap-2 disabled:opacity-50"
+              >
+                <span className="material-symbols-outlined text-base">verified_user</span>
+                <span>{isProvisioningCaptain ? 'Saving...' : 'Save Captain Login'}</span>
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
     </main>
