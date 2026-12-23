@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
 import { useToast } from '../context/ToastContext';
@@ -68,9 +68,24 @@ export const LiveAuctionRoom: React.FC = () => {
   }, [currentLot?.id, currentLot?.photoUrl]);
 
   // PHASE 3: Five most recently auctioned players (both sold and unsold), sorted by finalization time newest first
-  const recentlyAuctioned = [...state.history]
-    .sort((a, b) => (b.finalizedAt || 0) - (a.finalizedAt || 0))
-    .slice(0, 5);
+  const recentlyAuctioned = useMemo(
+    () =>
+      [...state.history]
+        .sort((a, b) => (b.finalizedAt || 0) - (a.finalizedAt || 0))
+        .slice(0, 5),
+    [state.history]
+  );
+
+  // Pre-compute per-team squad counts once per squadPlayers/teams change instead of per card per render
+  const squadCountsByTeamId = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof computeTeamSquadCounts>>();
+    for (const team of state.teams) {
+      map.set(team.id, computeTeamSquadCounts(team.id, state.squadPlayers));
+    }
+    return map;
+  }, [state.teams, state.squadPlayers]);
+
+  const teamCardLayout = useMemo(() => getTeamCardLayout(state.teams), [state.teams]);
 
   // Local state for bid input and modal
   const [bidInputValue, setBidInputValue] = useState<string>('10,500');
@@ -756,7 +771,7 @@ export const LiveAuctionRoom: React.FC = () => {
                   </label>
                 </div>
                 {(() => {
-                  const layout = getTeamCardLayout(state.teams);
+                  const layout = teamCardLayout;
                   const gapPx = 10; // matches gap-2.5
                   return (
                     <div className="flex flex-col gap-2.5">
@@ -770,7 +785,9 @@ export const LiveAuctionRoom: React.FC = () => {
                             {row.items.map((team) => {
                               const isSelected = state.selectedBiddingTeam === team.name;
                               const isLeading = state.leadingTeam === team.name;
-                              const counts = computeTeamSquadCounts(team.id, state.squadPlayers);
+                              const counts =
+                                squadCountsByTeamId.get(team.id) ||
+                                computeTeamSquadCounts(team.id, state.squadPlayers);
                               const breakdown = calculateReserveBreakdown({
                                 config: squadComposition,
                                 counts,

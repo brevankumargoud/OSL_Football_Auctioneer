@@ -23,3 +23,10 @@
 - Unrelated local changes in `api/index.mjs` are preserved and regenerated via `npm run build`.
 - No automatic Git commit, push, deploy, or live database mutations.
 - Migration `019_team_logos_and_dynamic_teams.sql` must be applied manually in Supabase SQL Editor.
+
+## Phase 1 Performance Audit Context (2026-12-23)
+- **Target SLA:** Every critical auctioneer action completes in **< 1,000 ms end-to-end**.
+- **Root cause pattern:** Live latency (1.65s–4.14s) is dominated by request amplification (`AuctionContext.loadDatabaseData()` = 1 + 8 requests called after almost every mutation), sequential double-auth checks (`src/server/auth.ts`), redundant pre-flight reads in `lotRoutes.ts`, 2-round-trip bid/undo calls, and an unfiltered `SELECT * FROM players` in `playerRoutes.ts`.
+- **Realtime / Polling:** None currently; synchronization is pull-based.
+- **Deployment topology:** Catch-all Vercel Node serverless function (`api/index.mjs` via `vercel.json` rewrite) talking to Supabase Auth & PostgREST over HTTP. Function region vs. DB region parity should be checked in Phase 2 (`PERF-09`).
+- **Safety boundary:** Phase 1 made **zero** source code, schema, dependency, or deployment changes. Full audit: [performance-audit.md](engineering-notes/performance-audit.md).

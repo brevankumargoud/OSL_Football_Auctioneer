@@ -52,6 +52,12 @@ import {
   handleGetPoolConfigurations,
   handleUpdatePoolConfigurations,
 } from './routes/poolRoutes.ts';
+import { handleGetBootstrap } from './routes/bootstrapRoutes.ts';
+import {
+  runWithRequestTiming,
+  buildServerTimingHeader,
+  type RequestTimings,
+} from './timing.ts';
 
 function parseBody(req: IncomingMessage, maxBytes: number = 1e6): Promise<any> {
   const preParsed = (req as IncomingMessage & { body?: unknown }).body;
@@ -134,7 +140,9 @@ function sendResponse(
   statusCode: number,
   data: any,
   origin?: string,
-  headers: Record<string, string> = {}
+  headers: Record<string, string> = {},
+  timings?: RequestTimings,
+  reqMeta?: { method: string; pathname: string }
 ) {
   let normalizedData = data;
   if (statusCode >= 400 && data && typeof data === 'object' && typeof data.error === 'string') {
@@ -147,10 +155,33 @@ function sendResponse(
   }
 
   const payload = JSON.stringify(normalizedData);
+  const byteLength = Buffer.byteLength(payload);
+  const timingHeaders: Record<string, string> = {};
+  if (timings) {
+    timingHeaders['Server-Timing'] = buildServerTimingHeader(timings);
+    const totalMs = Math.max(0, performance.now() - timings.startTime);
+    if (reqMeta) {
+      console.log(
+        JSON.stringify({
+          type: 'osl_api_timing',
+          method: reqMeta.method,
+          path: reqMeta.pathname,
+          status: statusCode,
+          totalMs: Number(totalMs.toFixed(1)),
+          authMs: Number(timings.authMs.toFixed(1)),
+          authCacheHit: Boolean(timings.authCacheHit),
+          dbMs: Number(timings.dbMs.toFixed(1)),
+          bytes: byteLength,
+        })
+      );
+    }
+  }
+
   res.writeHead(statusCode, {
     'Content-Type': 'application/json',
-    'Content-Length': Buffer.byteLength(payload),
+    'Content-Length': byteLength,
     ...buildCorsHeaders(origin),
+    ...timingHeaders,
     ...headers,
   });
   res.end(payload);
@@ -163,28 +194,36 @@ export async function handleApiRequest(
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<void> {
-  const host = req.headers.host || 'localhost';
-  const reqUrl = new URL(req.url || '/', `http://${host}`);
-  const pathname = reqUrl.pathname.replace(/\/+$/, '') || '/';
-  const method = (req.method || 'GET').toUpperCase();
-  const authHeader = req.headers.authorization;
-  const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
-  const reply = (statusCode: number, data: any) => sendResponse(res, statusCode, data, origin);
+  const { promise, timings } = runWithRequestTiming(async () => {
+    const host = req.headers.host || 'localhost';
+    const reqUrl = new URL(req.url || '/', `http://${host}`);
+    const pathname = reqUrl.pathname.replace(/\/+$/, '') || '/';
+    const method = (req.method || 'GET').toUpperCase();
+    const authHeader = req.headers.authorization;
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+    const reply = (statusCode: number, data: any) =>
+      sendResponse(res, statusCode, data, origin, {}, timings, { method, pathname });
 
-  // Log API request for debugging and tracing
-  console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
+    // Log API request for debugging and tracing
+    console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
 
-  // 1. Handle CORS Preflight OPTIONS requests
-  if (method === 'OPTIONS') {
-    res.writeHead(204, {
-      ...buildCorsHeaders(origin),
-      'Access-Control-Max-Age': '86400',
-    });
-    res.end();
-    return;
-  }
+    // 1. Handle CORS Preflight OPTIONS requests
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        ...buildCorsHeaders(origin),
+        'Access-Control-Max-Age': '86400',
+      });
+      res.end();
+      return;
+    }
 
-  try {
+    try {
+      // 1b. Consolidated Bootstrap route: GET /api/bootstrap
+      if (pathname === '/api/bootstrap' && method === 'GET') {
+        const result = await handleGetBootstrap(authHeader);
+        reply(result.status, result.body);
+        return;
+      }
     // 2. Health check route
     if (pathname === '/api/health' && method === 'GET') {
       reply(200, {
@@ -642,4 +681,6 @@ export async function handleApiRequest(
       message: err.message || 'An unexpected server error occurred.',
     });
   }
+  });
+  await promise;
 }

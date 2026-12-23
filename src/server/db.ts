@@ -1,4 +1,5 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
+import { createHash } from 'node:crypto';
 
 function getRequiredEnvConfig() {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
@@ -54,17 +55,53 @@ export const serverSupabase: SupabaseClient = new Proxy({} as SupabaseClient, {
   },
 });
 
+const AUTH_CLIENT_TTL_MS = 30_000;
+const AUTH_CLIENT_MAX_ENTRIES = 128;
+
+interface CachedAuthClient {
+  client: SupabaseClient;
+  expiresAt: number;
+}
+
+const authClientCache = new Map<string, CachedAuthClient>();
+
+function hashToken(token: string): string {
+  return createHash('sha256').update(token).digest('hex');
+}
+
+function pruneAuthClientCache(now: number) {
+  if (authClientCache.size < AUTH_CLIENT_MAX_ENTRIES) return;
+  for (const [key, entry] of authClientCache) {
+    if (entry.expiresAt <= now) {
+      authClientCache.delete(key);
+    }
+  }
+  if (authClientCache.size >= AUTH_CLIENT_MAX_ENTRIES) {
+    const oldestKey = authClientCache.keys().next().value;
+    if (oldestKey) authClientCache.delete(oldestKey);
+  }
+}
+
 /**
- * Creates an authorized server-side Supabase client scoped to the authenticated caller's JWT.
- * Ensures caller's user context and RLS policies are strictly enforced in PostgreSQL.
+ * Returns a short-TTL cached Supabase client scoped to the caller's exact JWT hash,
+ * avoiding repeated createClient() overhead across rapid live auction actions.
+ * Token isolation is strict: clients are keyed by SHA-256(token), never by userId.
  */
 export function getAuthenticatedServerSupabase(userAccessToken?: string): SupabaseClient {
   if (!userAccessToken) {
     return getServerSupabase();
   }
 
+  const now = Date.now();
+  const key = hashToken(userAccessToken);
+  const existing = authClientCache.get(key);
+  if (existing && existing.expiresAt > now) {
+    return existing.client;
+  }
+
+  pruneAuthClientCache(now);
   const { url, anonKey } = getRequiredEnvConfig();
-  return createClient(url, anonKey, {
+  const client = createClient(url, anonKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false,
@@ -75,4 +112,15 @@ export function getAuthenticatedServerSupabase(userAccessToken?: string): Supaba
       },
     },
   });
+
+  authClientCache.set(key, {
+    client,
+    expiresAt: now + AUTH_CLIENT_TTL_MS,
+  });
+
+  return client;
+}
+
+export function clearAuthenticatedClientCache(): void {
+  authClientCache.clear();
 }

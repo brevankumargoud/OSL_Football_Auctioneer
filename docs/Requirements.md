@@ -39,3 +39,30 @@
 - Dynamic Pool B reserved purse calculations.
 - Captain and retained-player exclusions from Pool A / Pool B counts.
 - Per-session purse isolation, auction stop, and session history.
+
+---
+
+# Requirements — Phase 1 Performance Optimization
+
+## 5. Performance Targets & SLA
+- **Primary objective:** Every critical auctioneer user action must complete in **< 1,000 ms end-to-end** (from user interaction until the UI reflects the server-confirmed result).
+- **Critical operations covered:**
+  1. Draw a player (`POST /api/lots/draw`)
+  2. Record a bid (`POST /api/lots/:id/bid`)
+  3. Undo last bid (`POST /api/lots/:id/undo-bid`)
+  4. Mark a player sold (`POST /api/lots/:id/sold`)
+  5. Mark a player unsold (`POST /api/lots/:id/unsold`)
+  6. Add a player (`POST /api/players`)
+  7. Edit player details (`PATCH /api/players/:id`)
+  8. Comparable management operations (delete player, session load/refresh).
+
+## 6. Measurement Criteria
+- Track end-to-end wall-clock latency, HTTP request count per action, cumulative request duration, `Server-Timing` breakdown (`auth`, `db`, `total`), payload sizes, and React render frequency.
+- Report cold-start latency separately from warm **p50 (median)** and **p95** over 10 equivalent runs.
+- Do not confuse cumulative duration of parallel requests with wall-clock action latency.
+
+## 7. Correctness & Concurrency Constraints
+- Zero relaxation of PostgreSQL `FOR UPDATE` row locks, partial unique indexes (`idx_one_active_lot_per_session`, `idx_unique_sold_player_per_session`), or `SECURITY DEFINER` admin checks inside RPCs.
+- All financial calculations (purse remaining, Pool A/B reserves, exact Pool A allocation, squad composition) remain authoritatively validated on the backend/database.
+- Targeted frontend state updates must derive from **server-confirmed mutation responses**, never speculative client-only writes for financial transitions.
+- See [performance-audit.md](engineering-notes/performance-audit.md) for the full Phase 1 audit report.

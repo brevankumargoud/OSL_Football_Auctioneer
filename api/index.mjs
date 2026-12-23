@@ -52,6 +52,7 @@ import { z } from "zod";
 
 // src/server/db.ts
 import { createClient } from "@supabase/supabase-js";
+import { createHash } from "node:crypto";
 function getRequiredEnvConfig() {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");
   const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.PUBLISHABLE_KEY || "").trim();
@@ -88,12 +89,37 @@ var serverSupabase = new Proxy({}, {
     return typeof value === "function" ? value.bind(client) : value;
   }
 });
+var AUTH_CLIENT_TTL_MS = 3e4;
+var AUTH_CLIENT_MAX_ENTRIES = 128;
+var authClientCache = /* @__PURE__ */ new Map();
+function hashToken(token) {
+  return createHash("sha256").update(token).digest("hex");
+}
+function pruneAuthClientCache(now) {
+  if (authClientCache.size < AUTH_CLIENT_MAX_ENTRIES) return;
+  for (const [key, entry] of authClientCache) {
+    if (entry.expiresAt <= now) {
+      authClientCache.delete(key);
+    }
+  }
+  if (authClientCache.size >= AUTH_CLIENT_MAX_ENTRIES) {
+    const oldestKey = authClientCache.keys().next().value;
+    if (oldestKey) authClientCache.delete(oldestKey);
+  }
+}
 function getAuthenticatedServerSupabase(userAccessToken) {
   if (!userAccessToken) {
     return getServerSupabase();
   }
+  const now = Date.now();
+  const key = hashToken(userAccessToken);
+  const existing = authClientCache.get(key);
+  if (existing && existing.expiresAt > now) {
+    return existing.client;
+  }
+  pruneAuthClientCache(now);
   const { url, anonKey } = getRequiredEnvConfig();
-  return createClient(url, anonKey, {
+  const client = createClient(url, anonKey, {
     auth: {
       persistSession: false,
       autoRefreshToken: false
@@ -104,11 +130,96 @@ function getAuthenticatedServerSupabase(userAccessToken) {
       }
     }
   });
+  authClientCache.set(key, {
+    client,
+    expiresAt: now + AUTH_CLIENT_TTL_MS
+  });
+  return client;
 }
 
 // src/server/auth.ts
+import { createHash as createHash2 } from "node:crypto";
+
+// src/server/timing.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+var timingStorage = new AsyncLocalStorage();
+function runWithRequestTiming(fn) {
+  const timings = {
+    startTime: performance.now(),
+    authMs: 0,
+    dbMs: 0
+  };
+  const promise = timingStorage.run(timings, fn);
+  return { promise, timings };
+}
+function recordAuthTiming(durationMs, cacheHit = false) {
+  const store = timingStorage.getStore();
+  if (store) {
+    store.authMs += durationMs;
+    if (cacheHit) store.authCacheHit = true;
+  }
+}
+function recordDbTiming(durationMs) {
+  const store = timingStorage.getStore();
+  if (store) {
+    store.dbMs += durationMs;
+  }
+}
+function buildServerTimingHeader(timings) {
+  const totalMs = Math.max(0, performance.now() - timings.startTime);
+  const parts = [
+    `total;dur=${totalMs.toFixed(1)}`,
+    `auth;dur=${timings.authMs.toFixed(1)}${timings.authCacheHit ? ';desc="cache-hit"' : ""}`,
+    `db;dur=${timings.dbMs.toFixed(1)}`
+  ];
+  return parts.join(", ");
+}
+
+// src/server/auth.ts
+var AUTH_CACHE_TTL_MS = 2e4;
+var AUTH_CACHE_MAX_ENTRIES = 256;
+var authVerificationCache = /* @__PURE__ */ new Map();
+function hashAuthToken(token) {
+  return createHash2("sha256").update(token).digest("hex");
+}
+function getJwtExpMs(token) {
+  try {
+    const parts = token.split(".");
+    if (parts.length !== 3) return null;
+    const payloadJson = Buffer.from(parts[1], "base64url").toString("utf8");
+    const payload = JSON.parse(payloadJson);
+    if (typeof payload?.exp === "number" && Number.isFinite(payload.exp)) {
+      return payload.exp * 1e3;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function computeAuthCacheExpiry(nowMs, tokenExpMs, ttlMs = AUTH_CACHE_TTL_MS) {
+  const ttlCap = nowMs + ttlMs;
+  if (tokenExpMs !== null) {
+    if (tokenExpMs <= nowMs) return null;
+    return Math.min(ttlCap, tokenExpMs);
+  }
+  return ttlCap;
+}
+function pruneAuthCache(now) {
+  if (authVerificationCache.size < AUTH_CACHE_MAX_ENTRIES) return;
+  for (const [k, v] of authVerificationCache) {
+    if (v.expiresAt <= now) {
+      authVerificationCache.delete(k);
+    }
+  }
+  if (authVerificationCache.size >= AUTH_CACHE_MAX_ENTRIES) {
+    const oldest = authVerificationCache.keys().next().value;
+    if (oldest) authVerificationCache.delete(oldest);
+  }
+}
 async function verifyUserAuth(authHeader) {
+  const t0 = performance.now();
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    recordAuthTiming(performance.now() - t0, false);
     return {
       authenticated: false,
       user: null,
@@ -117,11 +228,19 @@ async function verifyUserAuth(authHeader) {
   }
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
   if (!token) {
+    recordAuthTiming(performance.now() - t0, false);
     return {
       authenticated: false,
       user: null,
       error: "Empty authentication token provided."
     };
+  }
+  const now = Date.now();
+  const cacheKey = hashAuthToken(token);
+  const cached = authVerificationCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    recordAuthTiming(performance.now() - t0, true);
+    return cached.result;
   }
   try {
     const {
@@ -129,6 +248,7 @@ async function verifyUserAuth(authHeader) {
       error: userErr
     } = await serverSupabase.auth.getUser(token);
     if (userErr || !user) {
+      recordAuthTiming(performance.now() - t0, false);
       return {
         authenticated: false,
         user: null,
@@ -164,7 +284,7 @@ async function verifyUserAuth(authHeader) {
         }
       }
     }
-    return {
+    const result = {
       authenticated: true,
       user: {
         id: user.id,
@@ -175,7 +295,15 @@ async function verifyUserAuth(authHeader) {
         captainTeamId
       }
     };
+    const expiresAt = computeAuthCacheExpiry(now, getJwtExpMs(token));
+    if (expiresAt !== null) {
+      pruneAuthCache(now);
+      authVerificationCache.set(cacheKey, { result, expiresAt });
+    }
+    recordAuthTiming(performance.now() - t0, false);
+    return result;
   } catch (err) {
+    recordAuthTiming(performance.now() - t0, false);
     console.error("[ServerAuth] Unexpected error during token verification:", err);
     return {
       authenticated: false,
@@ -1647,6 +1775,14 @@ async function handleProvisionCaptain(rawBody, authHeader) {
 }
 
 // src/server/routes/lotRoutes.ts
+async function timedDb(fn) {
+  const t0 = performance.now();
+  try {
+    return await fn();
+  } finally {
+    recordDbTiming(performance.now() - t0);
+  }
+}
 var uuidRegex4 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function mapLotToResponse(lot) {
   const bids = Array.isArray(lot.bids) ? lot.bids.sort((a, b) => (a.bid_sequence || 0) - (b.bid_sequence || 0)).map((b) => ({
@@ -1704,30 +1840,19 @@ async function handleDrawNextPlayer(sessionId, authHeader) {
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
   try {
-    const { data: session, error: sessionErr } = await client.from("auction_sessions").select("id, status, active_stage, active_lot_id, is_live_started").eq("id", sessionId).single();
-    if (sessionErr || !session) {
-      return {
-        status: 404,
-        body: { error: `Auction session not found: ${sessionErr?.message || sessionId}` }
-      };
-    }
-    if (session.status === "completed") {
-      return {
-        status: 400,
-        body: { error: "Auction session is completed. No further lots can be drawn." }
-      };
-    }
-    if (session.status === "paused") {
-      return {
-        status: 400,
-        body: { error: "Auction session is currently paused. Resume the session before drawing another player." }
-      };
-    }
-    if (session.status === "draft" || session.status === "setup") {
-      console.log(`[LotRoutes] Auto-activating auction session ${sessionId} via osl_start_session...`);
-      const { error: startErr } = await client.rpc("osl_start_session", {
+    let { data: drawResult, error: drawErr } = await timedDb(
+      () => client.rpc("osl_draw_next_player", {
         p_session_id: sessionId
-      });
+      })
+    );
+    let autoStartedSession = null;
+    if (drawErr && typeof drawErr.message === "string" && /Current status:\s*(draft|setup)/i.test(drawErr.message)) {
+      console.log(`[LotRoutes] Auto-activating auction session ${sessionId} via osl_start_session...`);
+      const { error: startErr } = await timedDb(
+        () => client.rpc("osl_start_session", {
+          p_session_id: sessionId
+        })
+      );
       if (startErr) {
         console.error("[LotRoutes] Failed to auto-start session:", startErr);
         return {
@@ -1735,30 +1860,31 @@ async function handleDrawNextPlayer(sessionId, authHeader) {
           body: { error: `Failed to activate auction session: ${startErr.message}` }
         };
       }
+      const [retryRes, sessRes] = await timedDb(
+        () => Promise.all([
+          client.rpc("osl_draw_next_player", { p_session_id: sessionId }),
+          client.from("auction_sessions").select("*").eq("id", sessionId).single()
+        ])
+      );
+      drawResult = retryRes.data;
+      drawErr = retryRes.error;
+      autoStartedSession = sessRes.data || null;
     }
-    const { data: activeLots, error: activeErr } = await client.from("auction_lots").select("id, lot_number").eq("session_id", sessionId).eq("outcome", "active").limit(1);
-    if (activeErr) {
-      return {
-        status: 500,
-        body: { error: `Database error checking active lots: ${activeErr.message}` }
-      };
-    }
-    if (activeLots && activeLots.length > 0) {
-      return {
-        status: 409,
-        body: {
-          error: `An active lot (Lot #${activeLots[0].lot_number}) is currently on the auction block. Settle or cancel it before drawing another player.`,
-          code: "ACTIVE_LOT_EXISTS",
-          lotId: activeLots[0].id
-        }
-      };
-    }
-    const { data: drawResult, error: drawErr } = await client.rpc("osl_draw_next_player", {
-      p_session_id: sessionId
-    });
     if (drawErr) {
       console.error("[LotRoutes] Error executing osl_draw_next_player:", drawErr);
       const msg = drawErr.message || "Database error executing player draw.";
+      if (/not found/i.test(msg)) {
+        return {
+          status: 404,
+          body: { error: msg }
+        };
+      }
+      if (/completed|paused/i.test(msg)) {
+        return {
+          status: 400,
+          body: { error: msg }
+        };
+      }
       if (msg.includes("Pool exhaustion")) {
         return {
           status: 400,
@@ -1789,25 +1915,28 @@ async function handleDrawNextPlayer(sessionId, authHeader) {
         body: { error: "Database function did not return a valid lot_id.", raw: drawResult }
       };
     }
-    const { data: lotRecord, error: fetchErr } = await client.from("auction_lots").select(`
-        id,
-        session_id,
-        lot_number,
-        pool_at_draw,
-        outcome,
-        base_price,
-        current_bid,
-        leading_team_id,
-        drawn_at,
-        player:players (*),
-        leading_team:teams!auction_lots_leading_team_id_fkey (*)
-      `).eq("id", lotId).single();
+    const { data: lotRecord, error: fetchErr } = await timedDb(
+      () => client.from("auction_lots").select(`
+          id,
+          session_id,
+          lot_number,
+          pool_at_draw,
+          outcome,
+          base_price,
+          current_bid,
+          leading_team_id,
+          drawn_at,
+          player:players (*),
+          leading_team:teams!auction_lots_leading_team_id_fkey (*)
+        `).eq("id", lotId).single()
+    );
     if (fetchErr || !lotRecord) {
       console.warn("[LotRoutes] Lot created but failed to hydrate full record:", fetchErr);
       return {
         status: 201,
         body: {
           status: "success",
+          session: autoStartedSession,
           lot: {
             id: lotId,
             sessionId,
@@ -1823,6 +1952,7 @@ async function handleDrawNextPlayer(sessionId, authHeader) {
       status: 201,
       body: {
         status: "success",
+        session: autoStartedSession,
         lot: mapLotToResponse(lotRecord)
       }
     };
@@ -2031,53 +2161,27 @@ async function handleMarkLotSold(lotId, body, authHeader) {
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
   try {
-    const { data: lot, error: lotErr } = await client.from("auction_lots").select("id, session_id, outcome, current_bid, leading_team_id").eq("id", lotId).single();
-    if (lotErr || !lot) {
-      return {
-        status: 404,
-        body: { error: `Lot not found: ${lotErr?.message || lotId}` }
-      };
-    }
-    if (lot.outcome === "sold") {
-      return {
-        status: 200,
-        body: { status: "already_settled", lotId }
-      };
-    }
-    if (lot.outcome !== "active") {
-      return {
-        status: 400,
-        body: { error: `Cannot settle lot: Lot ${lotId} is not active (Outcome: ${lot.outcome}).` }
-      };
-    }
-    if (!lot.leading_team_id) {
-      return {
-        status: 400,
-        body: {
-          error: "Cannot mark lot sold: No valid bid has been recorded for this lot. Use Mark Unsold if no team bid.",
-          code: "NO_VALID_BID"
-        }
-      };
-    }
-    if (lot.leading_team_id !== winningTeamId || Number(lot.current_bid) !== finalPrice) {
-      return {
-        status: 400,
-        body: {
-          error: "Bidding mismatch: Winning team and final price must match the recorded leading bid.",
-          code: "BID_MISMATCH"
-        }
-      };
-    }
-    const { data: soldResult, error: soldErr } = await client.rpc("osl_mark_lot_sold", {
-      p_lot_id: lotId,
-      p_winning_team_id: winningTeamId,
-      p_final_price: finalPrice
-    });
+    const { data: soldResult, error: soldErr } = await timedDb(
+      () => client.rpc("osl_mark_lot_sold", {
+        p_lot_id: lotId,
+        p_winning_team_id: winningTeamId,
+        p_final_price: finalPrice
+      })
+    );
     if (soldErr) {
       console.error("[LotRoutes] Error executing osl_mark_lot_sold:", soldErr);
+      const msg = soldErr.message || "Database error settling lot as sold.";
+      const status = /not found/i.test(msg) ? 404 : 400;
+      const code = msg.includes("No bids were placed") ? "NO_VALID_BID" : msg.includes("Bidding mismatch") ? "BID_MISMATCH" : void 0;
       return {
-        status: 400,
-        body: { error: soldErr.message || "Database error settling lot as sold." }
+        status,
+        body: code ? { error: msg, code } : { error: msg }
+      };
+    }
+    if (soldResult?.status === "already_settled") {
+      return {
+        status: 200,
+        body: { status: "already_settled", lotId, result: soldResult }
       };
     }
     return {
@@ -2118,33 +2222,24 @@ async function handleMarkLotUnsold(lotId, authHeader) {
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
   try {
-    const { data: lot, error: lotErr } = await client.from("auction_lots").select("id, session_id, outcome, leading_team_id").eq("id", lotId).single();
-    if (lotErr || !lot) {
-      return {
-        status: 404,
-        body: { error: `Lot not found: ${lotErr?.message || lotId}` }
-      };
-    }
-    if (lot.outcome === "unsold") {
-      return {
-        status: 200,
-        body: { status: "already_unsold", lotId }
-      };
-    }
-    if (lot.outcome !== "active") {
-      return {
-        status: 400,
-        body: { error: `Cannot mark lot unsold: Lot ${lotId} is not active (Outcome: ${lot.outcome}).` }
-      };
-    }
-    const { data: unsoldResult, error: unsoldErr } = await client.rpc("osl_mark_lot_unsold", {
-      p_lot_id: lotId
-    });
+    const { data: unsoldResult, error: unsoldErr } = await timedDb(
+      () => client.rpc("osl_mark_lot_unsold", {
+        p_lot_id: lotId
+      })
+    );
     if (unsoldErr) {
       console.error("[LotRoutes] Error executing osl_mark_lot_unsold:", unsoldErr);
+      const msg = unsoldErr.message || "Database error marking lot unsold.";
+      const status = /not found/i.test(msg) ? 404 : 400;
       return {
-        status: 400,
-        body: { error: unsoldErr.message || "Database error marking lot unsold." }
+        status,
+        body: { error: msg }
+      };
+    }
+    if (unsoldResult?.status === "already_unsold") {
+      return {
+        status: 200,
+        body: { status: "already_unsold", lotId, result: unsoldResult }
       };
     }
     return {
@@ -2199,11 +2294,13 @@ async function handleRecordBid(lotId, body, authHeader) {
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
   try {
-    const { data: bidResult, error: bidErr } = await client.rpc("osl_record_bid", {
-      p_lot_id: lotId,
-      p_team_id: teamId,
-      p_amount: amount
-    });
+    const { data: bidResult, error: bidErr } = await timedDb(
+      () => client.rpc("osl_record_bid", {
+        p_lot_id: lotId,
+        p_team_id: teamId,
+        p_amount: amount
+      })
+    );
     if (bidErr) {
       console.error("[LotRoutes] Error executing osl_record_bid:", bidErr);
       return {
@@ -2211,11 +2308,26 @@ async function handleRecordBid(lotId, body, authHeader) {
         body: { error: bidErr.message || "Database error recording bid." }
       };
     }
+    const bidAmount = Number(bidResult?.amount ?? amount);
+    const leadingTeamName = String(bidResult?.leading_team || "");
+    const bidEntry = bidResult?.bid_id ? {
+      id: String(bidResult.bid_id),
+      bidAmount,
+      teamName: leadingTeamName,
+      timestamp: (/* @__PURE__ */ new Date()).toLocaleTimeString("en-IN", { hour12: false })
+    } : null;
     return {
       status: 200,
       body: {
         status: "success",
-        result: bidResult
+        result: bidResult,
+        bid: bidEntry,
+        activeLotUpdate: {
+          lotId,
+          currentBid: bidAmount,
+          leadingTeamId: teamId,
+          leadingTeamName: leadingTeamName || null
+        }
       }
     };
   } catch (err) {
@@ -2249,9 +2361,11 @@ async function handleUndoLastBid(lotId, authHeader) {
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
   try {
-    const { data: undoResult, error: undoErr } = await client.rpc("osl_undo_last_bid", {
-      p_lot_id: lotId
-    });
+    const { data: undoResult, error: undoErr } = await timedDb(
+      () => client.rpc("osl_undo_last_bid", {
+        p_lot_id: lotId
+      })
+    );
     if (undoErr) {
       console.error("[LotRoutes] Error executing osl_undo_last_bid:", undoErr);
       return {
@@ -2259,11 +2373,26 @@ async function handleUndoLastBid(lotId, authHeader) {
         body: { error: undoErr.message || "Database error undoing last bid." }
       };
     }
+    let restoredTeamName = null;
+    const restoredTeamId = undoResult?.restored_team_id || null;
+    if (restoredTeamId) {
+      const { data: teamRow } = await timedDb(
+        () => client.from("teams").select("name").eq("id", restoredTeamId).single()
+      );
+      restoredTeamName = teamRow?.name || null;
+    }
     return {
       status: 200,
       body: {
         status: "success",
-        result: undoResult
+        result: undoResult,
+        activeLotUpdate: {
+          lotId,
+          undoneBidId: undoResult?.undone_bid_id || null,
+          currentBid: Number(undoResult?.restored_amount ?? 0),
+          leadingTeamId: restoredTeamId,
+          leadingTeamName: restoredTeamName
+        }
       }
     };
   } catch (err) {
@@ -2347,25 +2476,29 @@ async function handleGetPlayers(sessionId, scope, authHeader) {
       "Pool A": 8e3,
       "Pool B": 4e3
     };
-    if (sessionId) {
-      const { data: configsData, error: configsErr } = await readClient.from("pool_configurations").select("pool_name, base_price").eq("session_id", sessionId);
-      if (!configsErr && Array.isArray(configsData)) {
-        for (const cfg of configsData) {
-          if (cfg.pool_name === "Pool A" || cfg.pool_name === "Pool B") {
-            poolBasePrices[cfg.pool_name] = Number(cfg.base_price);
-          }
+    const applyPoolConfigs = (configsData) => {
+      if (!Array.isArray(configsData)) return;
+      for (const cfg of configsData) {
+        if (cfg.pool_name === "Pool A" || cfg.pool_name === "Pool B") {
+          poolBasePrices[cfg.pool_name] = Number(cfg.base_price);
         }
       }
-    }
+    };
     if (scope === "staging") {
-      const { data: staged, error: stagedErr } = await readClient.from("staging_players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true });
-      if (stagedErr) {
+      const [configsRes2, stagedRes] = await Promise.all([
+        sessionId ? readClient.from("pool_configurations").select("pool_name, base_price").eq("session_id", sessionId) : Promise.resolve({ data: null, error: null }),
+        readClient.from("staging_players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true })
+      ]);
+      if (!configsRes2.error) {
+        applyPoolConfigs(configsRes2.data);
+      }
+      if (stagedRes.error) {
         return {
           status: 500,
-          body: { error: `Database error querying staging players: ${stagedErr.message}` }
+          body: { error: `Database error querying staging players: ${stagedRes.error.message}` }
         };
       }
-      const mappedStaging = (staged || []).map((p, idx) => ({
+      const mappedStaging = (stagedRes.data || []).map((p, idx) => ({
         id: p.id,
         lotNumber: idx + 1,
         name: p.name,
@@ -2387,31 +2520,35 @@ async function handleGetPlayers(sessionId, scope, authHeader) {
         body: { players: mappedStaging }
       };
     }
-    const { data: players, error: playersErr } = await serverSupabase.from("players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true });
-    if (playersErr) {
+    const [configsRes, playersRes, lotsRes, squadsRes] = await Promise.all([
+      sessionId ? readClient.from("pool_configurations").select("pool_name, base_price").eq("session_id", sessionId) : Promise.resolve({ data: null, error: null }),
+      sessionId ? serverSupabase.from("players").select("*").eq("session_id", sessionId).order("created_at", { ascending: true }).order("name", { ascending: true }) : serverSupabase.from("players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true }),
+      sessionId ? serverSupabase.from("auction_lots").select(`
+              id,
+              player_id,
+              lot_number,
+              pool_at_draw,
+              outcome,
+              base_price,
+              final_price,
+              winning_team_id,
+              settled_at,
+              winning_team:teams!auction_lots_winning_team_id_fkey (name)
+            `).eq("session_id", sessionId).order("lot_number", { ascending: false }) : Promise.resolve({ data: null, error: null }),
+      sessionId ? serverSupabase.from("team_squad_members").select("player_id, team_id, acquisition_type, cost, team:teams(name)").eq("session_id", sessionId) : Promise.resolve({ data: null, error: null })
+    ]);
+    if (!configsRes.error) {
+      applyPoolConfigs(configsRes.data);
+    }
+    if (playersRes.error) {
       return {
         status: 500,
-        body: { error: `Database error querying players: ${playersErr.message}` }
+        body: { error: `Database error querying players: ${playersRes.error.message}` }
       };
     }
     const lotByPlayerId = /* @__PURE__ */ new Map();
     const squadByPlayerId = /* @__PURE__ */ new Map();
     if (sessionId) {
-      const [lotsRes, squadsRes] = await Promise.all([
-        serverSupabase.from("auction_lots").select(`
-            id,
-            player_id,
-            lot_number,
-            pool_at_draw,
-            outcome,
-            base_price,
-            final_price,
-            winning_team_id,
-            settled_at,
-            winning_team:teams!auction_lots_winning_team_id_fkey (name)
-          `).eq("session_id", sessionId).order("lot_number", { ascending: false }),
-        serverSupabase.from("team_squad_members").select("player_id, team_id, acquisition_type, cost, team:teams(name)").eq("session_id", sessionId)
-      ]);
       if (!lotsRes.error && Array.isArray(lotsRes.data)) {
         for (const lot of lotsRes.data) {
           if (lot.outcome === "cancelled") continue;
@@ -2426,9 +2563,19 @@ async function handleGetPlayers(sessionId, scope, authHeader) {
         }
       }
     }
-    const sessionScopedPlayers = sessionId ? (players || []).filter(
-      (p) => p.session_id === sessionId || squadByPlayerId.has(p.id) || lotByPlayerId.has(p.id)
-    ) : players || [];
+    let sessionScopedPlayers = playersRes.data || [];
+    if (sessionId) {
+      const presentIds = new Set(sessionScopedPlayers.map((p) => p.id));
+      const missingIds = Array.from(
+        /* @__PURE__ */ new Set([...squadByPlayerId.keys(), ...lotByPlayerId.keys()])
+      ).filter((id) => !presentIds.has(id));
+      if (missingIds.length > 0) {
+        const { data: extraPlayers } = await serverSupabase.from("players").select("*").in("id", missingIds);
+        if (Array.isArray(extraPlayers) && extraPlayers.length > 0) {
+          sessionScopedPlayers = [...sessionScopedPlayers, ...extraPlayers];
+        }
+      }
+    }
     const mapped = sessionScopedPlayers.map((p, idx) => {
       const latestLot = lotByPlayerId.get(p.id);
       const squadEntry = squadByPlayerId.get(p.id);
@@ -2822,6 +2969,125 @@ async function handleUpdatePoolConfigurations(rawBody, authHeader) {
   }
 }
 
+// src/server/routes/bootstrapRoutes.ts
+async function handleGetBootstrap(authHeader) {
+  const t0 = performance.now();
+  try {
+    const sessionRes = await handleGetActiveSession();
+    if (sessionRes.status === 404 || !sessionRes.body?.session) {
+      recordDbTiming(performance.now() - t0);
+      return {
+        status: 200,
+        body: {
+          session: null,
+          balances: [],
+          squads: [],
+          activeLot: null,
+          players: [],
+          stagingPlayers: [],
+          history: [],
+          unsoldQueue: [],
+          poolAUnsoldQueue: [],
+          poolBUnsoldQueue: [],
+          poolConfigs: [],
+          setupSettings: {
+            initialPursePerTeam: 1e5,
+            minSquadSize: 1,
+            minPoolAPlayers: null,
+            minPoolBPlayers: 0,
+            exactPoolAAllocation: false
+          }
+        }
+      };
+    }
+    if (sessionRes.status !== 200) {
+      recordDbTiming(performance.now() - t0);
+      return sessionRes;
+    }
+    const session = sessionRes.body.session;
+    const sessionId = session.id;
+    const [
+      balancesRes,
+      squadsRes,
+      activeLotRes,
+      playersRes,
+      stagingRes,
+      historyRes,
+      poolConfigsRes,
+      setupSettingsRes
+    ] = await Promise.all([
+      handleGetTeamPurseBalances(sessionId),
+      handleGetSquadMembers(sessionId, null),
+      handleGetActiveLot(sessionId).catch(() => ({ status: 200, body: { lot: null } })),
+      handleGetPlayers(sessionId, null, authHeader),
+      handleGetPlayers(sessionId, "staging", authHeader).catch(() => ({
+        status: 200,
+        body: { players: [] }
+      })),
+      handleGetLotHistory(sessionId),
+      handleGetPoolConfigurations(sessionId),
+      handleGetSetupSettings().catch(() => ({
+        status: 200,
+        body: {
+          initialPursePerTeam: 1e5,
+          minSquadSize: 1,
+          minPoolAPlayers: null,
+          minPoolBPlayers: 0,
+          exactPoolAAllocation: false
+        }
+      }))
+    ]);
+    recordDbTiming(performance.now() - t0);
+    const requiredChecks = [
+      { name: "balances", res: balancesRes },
+      { name: "squads", res: squadsRes },
+      { name: "players", res: playersRes },
+      { name: "history", res: historyRes },
+      { name: "poolConfigs", res: poolConfigsRes }
+    ];
+    for (const check of requiredChecks) {
+      if (check.res.status !== 200) {
+        return {
+          status: check.res.status || 500,
+          body: {
+            error: check.res.body?.error || `Failed to load required auction bootstrap section: ${check.name}.`
+          }
+        };
+      }
+    }
+    return {
+      status: 200,
+      body: {
+        session,
+        balances: balancesRes.body.balances || [],
+        squads: squadsRes.body.squads || [],
+        activeLot: activeLotRes.status === 200 ? activeLotRes.body.lot || null : null,
+        players: playersRes.body.players || [],
+        stagingPlayers: stagingRes.status === 200 ? stagingRes.body.players || [] : [],
+        history: historyRes.body.history || [],
+        unsoldQueue: historyRes.body.unsoldQueue || [],
+        poolAUnsoldQueue: historyRes.body.poolAUnsoldQueue || [],
+        poolBUnsoldQueue: historyRes.body.poolBUnsoldQueue || [],
+        poolConfigs: poolConfigsRes.body.configurations || [],
+        setupSettings: setupSettingsRes.status === 200 ? setupSettingsRes.body : {
+          initialPursePerTeam: 1e5,
+          minSquadSize: 1,
+          minPoolAPlayers: null,
+          minPoolBPlayers: 0,
+          exactPoolAAllocation: false
+        }
+      }
+    };
+  } catch (err) {
+    recordDbTiming(performance.now() - t0);
+    console.error("[BootstrapRoutes] Unexpected error in handleGetBootstrap:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error loading auction bootstrap state." }
+    };
+  }
+}
+
 // src/server/router.ts
 function parseBody(req, maxBytes = 1e6) {
   const preParsed = req.body;
@@ -2883,7 +3149,7 @@ function buildCorsHeaders(origin) {
   }
   return headers;
 }
-function sendResponse(res, statusCode, data, origin, headers = {}) {
+function sendResponse(res, statusCode, data, origin, headers = {}, timings, reqMeta) {
   let normalizedData = data;
   if (statusCode >= 400 && data && typeof data === "object" && typeof data.error === "string") {
     const rawMsg = data.error;
@@ -2894,420 +3160,450 @@ function sendResponse(res, statusCode, data, origin, headers = {}) {
     }
   }
   const payload = JSON.stringify(normalizedData);
+  const byteLength = Buffer.byteLength(payload);
+  const timingHeaders = {};
+  if (timings) {
+    timingHeaders["Server-Timing"] = buildServerTimingHeader(timings);
+    const totalMs = Math.max(0, performance.now() - timings.startTime);
+    if (reqMeta) {
+      console.log(
+        JSON.stringify({
+          type: "osl_api_timing",
+          method: reqMeta.method,
+          path: reqMeta.pathname,
+          status: statusCode,
+          totalMs: Number(totalMs.toFixed(1)),
+          authMs: Number(timings.authMs.toFixed(1)),
+          authCacheHit: Boolean(timings.authCacheHit),
+          dbMs: Number(timings.dbMs.toFixed(1)),
+          bytes: byteLength
+        })
+      );
+    }
+  }
   res.writeHead(statusCode, {
     "Content-Type": "application/json",
-    "Content-Length": Buffer.byteLength(payload),
+    "Content-Length": byteLength,
     ...buildCorsHeaders(origin),
+    ...timingHeaders,
     ...headers
   });
   res.end(payload);
 }
 async function handleApiRequest(req, res) {
-  const host = req.headers.host || "localhost";
-  const reqUrl = new URL(req.url || "/", `http://${host}`);
-  const pathname = reqUrl.pathname.replace(/\/+$/, "") || "/";
-  const method = (req.method || "GET").toUpperCase();
-  const authHeader = req.headers.authorization;
-  const origin = typeof req.headers.origin === "string" ? req.headers.origin : void 0;
-  const reply = (statusCode, data) => sendResponse(res, statusCode, data, origin);
-  console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
-  if (method === "OPTIONS") {
-    res.writeHead(204, {
-      ...buildCorsHeaders(origin),
-      "Access-Control-Max-Age": "86400"
-    });
-    res.end();
-    return;
-  }
-  try {
-    if (pathname === "/api/health" && method === "GET") {
-      reply(200, {
-        status: "healthy",
-        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-        service: "OSL Auction Engine Backend API"
+  const { promise, timings } = runWithRequestTiming(async () => {
+    const host = req.headers.host || "localhost";
+    const reqUrl = new URL(req.url || "/", `http://${host}`);
+    const pathname = reqUrl.pathname.replace(/\/+$/, "") || "/";
+    const method = (req.method || "GET").toUpperCase();
+    const authHeader = req.headers.authorization;
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : void 0;
+    const reply = (statusCode, data) => sendResponse(res, statusCode, data, origin, {}, timings, { method, pathname });
+    console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
+    if (method === "OPTIONS") {
+      res.writeHead(204, {
+        ...buildCorsHeaders(origin),
+        "Access-Control-Max-Age": "86400"
       });
+      res.end();
       return;
     }
-    if ((pathname === "/api/sessions/active" || pathname === "/api/auction/active-session") && method === "GET") {
-      const result = await handleGetActiveSession();
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/teams/balances" && method === "GET") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const result = await handleGetTeamPurseBalances(sessionId);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/teams/squads" && method === "GET") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const teamId = reqUrl.searchParams.get("teamId");
-      const result = await handleGetSquadMembers(sessionId, teamId);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/teams" && method === "GET") {
-      const includeInactive = reqUrl.searchParams.get("includeInactive") === "true";
-      const result = await handleGetTeams(includeInactive);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/teams" && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+    try {
+      if (pathname === "/api/bootstrap" && method === "GET") {
+        const result = await handleGetBootstrap(authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleCreateTeam(body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/lots/active" && method === "GET") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const result = await handleGetActiveLot(sessionId);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/lots/draw" && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/health" && method === "GET") {
+        reply(200, {
+          status: "healthy",
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          service: "OSL Auction Engine Backend API"
+        });
         return;
       }
-      const sessionId = body?.sessionId || reqUrl.searchParams.get("sessionId");
-      const result = await handleDrawNextPlayer(sessionId, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const soldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/sold$/);
-    if (soldLotMatch && method === "POST") {
-      const lotId = soldLotMatch[1];
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if ((pathname === "/api/sessions/active" || pathname === "/api/auction/active-session") && method === "GET") {
+        const result = await handleGetActiveSession();
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleMarkLotSold(lotId, body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const unsoldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/unsold$/);
-    if (unsoldLotMatch && method === "POST") {
-      const lotId = unsoldLotMatch[1];
-      const result = await handleMarkLotUnsold(lotId, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const bidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/bid$/);
-    if (bidLotMatch && method === "POST") {
-      const lotId = bidLotMatch[1];
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/teams/balances" && method === "GET") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const result = await handleGetTeamPurseBalances(sessionId);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleRecordBid(lotId, body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const undoBidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/undo-bid$/);
-    if (undoBidLotMatch && method === "POST") {
-      const lotId = undoBidLotMatch[1];
-      const result = await handleUndoLastBid(lotId, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const patchTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)$/);
-    if (patchTeamMatch && method === "PATCH") {
-      const teamId = patchTeamMatch[1];
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/teams/squads" && method === "GET") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const teamId = reqUrl.searchParams.get("teamId");
+        const result = await handleGetSquadMembers(sessionId, teamId);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUpdateTeam(teamId, body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (patchTeamMatch && method === "DELETE") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const result = await handleRemoveTeam(patchTeamMatch[1], sessionId, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const restoreTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/restore$/);
-    if (restoreTeamMatch && method === "POST") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const result = await handleRestoreTeam(restoreTeamMatch[1], sessionId, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const addRetainedMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/retained$/);
-    if (addRetainedMatch && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/teams" && method === "GET") {
+        const includeInactive = reqUrl.searchParams.get("includeInactive") === "true";
+        const result = await handleGetTeams(includeInactive);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleAddRetainedPlayer(addRetainedMatch[1], body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const removeRetainedMatch = pathname.match(
-      /^\/api\/teams\/([0-9a-fA-F-]+)\/retained\/([0-9a-fA-F-]+)$/
-    );
-    if (removeRetainedMatch && method === "DELETE") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const result = await handleRemoveRetainedPlayer(
-        removeRetainedMatch[1],
-        removeRetainedMatch[2],
-        sessionId,
-        authHeader
+      if (pathname === "/api/teams" && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleCreateTeam(body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/lots/active" && method === "GET") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const result = await handleGetActiveLot(sessionId);
+        reply(result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/lots/draw" && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const sessionId = body?.sessionId || reqUrl.searchParams.get("sessionId");
+        const result = await handleDrawNextPlayer(sessionId, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const soldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/sold$/);
+      if (soldLotMatch && method === "POST") {
+        const lotId = soldLotMatch[1];
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleMarkLotSold(lotId, body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const unsoldLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/unsold$/);
+      if (unsoldLotMatch && method === "POST") {
+        const lotId = unsoldLotMatch[1];
+        const result = await handleMarkLotUnsold(lotId, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const bidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/bid$/);
+      if (bidLotMatch && method === "POST") {
+        const lotId = bidLotMatch[1];
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleRecordBid(lotId, body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const undoBidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/undo-bid$/);
+      if (undoBidLotMatch && method === "POST") {
+        const lotId = undoBidLotMatch[1];
+        const result = await handleUndoLastBid(lotId, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const patchTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)$/);
+      if (patchTeamMatch && method === "PATCH") {
+        const teamId = patchTeamMatch[1];
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUpdateTeam(teamId, body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      if (patchTeamMatch && method === "DELETE") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const result = await handleRemoveTeam(patchTeamMatch[1], sessionId, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const restoreTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/restore$/);
+      if (restoreTeamMatch && method === "POST") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const result = await handleRestoreTeam(restoreTeamMatch[1], sessionId, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const addRetainedMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/retained$/);
+      if (addRetainedMatch && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleAddRetainedPlayer(addRetainedMatch[1], body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const removeRetainedMatch = pathname.match(
+        /^\/api\/teams\/([0-9a-fA-F-]+)\/retained\/([0-9a-fA-F-]+)$/
       );
-      reply(result.status, result.body);
-      return;
-    }
-    const captainPhotoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/captain-photo$/);
-    if (captainPhotoMatch && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req, 8 * 1024 * 1024);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (removeRetainedMatch && method === "DELETE") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const result = await handleRemoveRetainedPlayer(
+          removeRetainedMatch[1],
+          removeRetainedMatch[2],
+          sessionId,
+          authHeader
+        );
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUploadCaptainPhoto(captainPhotoMatch[1], body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const teamLogoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/logo$/);
-    if (teamLogoMatch && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req, 8 * 1024 * 1024);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      const captainPhotoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/captain-photo$/);
+      if (captainPhotoMatch && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req, 8 * 1024 * 1024);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUploadCaptainPhoto(captainPhotoMatch[1], body, authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUploadTeamLogo(teamLogoMatch[1], body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (teamLogoMatch && method === "DELETE") {
-      const result = await handleRemoveTeamLogo(teamLogoMatch[1], authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/admin/captains" && method === "GET") {
-      const result = await handleGetCaptains(authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/admin/captains" && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      const teamLogoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/logo$/);
+      if (teamLogoMatch && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req, 8 * 1024 * 1024);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUploadTeamLogo(teamLogoMatch[1], body, authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleProvisionCaptain(body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/lots/history" && method === "GET") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const result = await handleGetLotHistory(sessionId);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/players" && method === "GET") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const scope = reqUrl.searchParams.get("scope");
-      const result = await handleGetPlayers(sessionId, scope, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/players" && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (teamLogoMatch && method === "DELETE") {
+        const result = await handleRemoveTeamLogo(teamLogoMatch[1], authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleCreatePlayer(body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/players/emergency-reset" && method === "POST") {
-      const result = await handleEmergencyRemoveStagedPlayers(authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const playerMatch = pathname.match(/^\/api\/players\/([0-9a-fA-F-]+)$/);
-    if (playerMatch && method === "PATCH") {
-      const playerId = playerMatch[1];
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/admin/captains" && method === "GET") {
+        const result = await handleGetCaptains(authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUpdatePlayer(playerId, body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (playerMatch && method === "DELETE") {
-      const playerId = playerMatch[1];
-      const result = await handleDeletePlayer(playerId, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/pool-configurations" && method === "GET") {
-      const sessionId = reqUrl.searchParams.get("sessionId");
-      const result = await handleGetPoolConfigurations(sessionId);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/pool-configurations" && method === "PUT") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/admin/captains" && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleProvisionCaptain(body, authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUpdatePoolConfigurations(body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/sessions/new" && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/lots/history" && method === "GET") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const result = await handleGetLotHistory(sessionId);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleCreateAndStartNewSession(body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/sessions/reset-all" && method === "POST") {
-      const result = await handleResetEntireAuctionData(authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const startSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/start$/);
-    if (startSessionMatch && method === "POST") {
-      const result = await handleStartSession(startSessionMatch[1], authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const pauseSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/pause$/);
-    if (pauseSessionMatch && method === "POST") {
-      const result = await handlePauseSession(pauseSessionMatch[1], authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const resumeSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/resume$/);
-    if (resumeSessionMatch && method === "POST") {
-      const result = await handleResumeSession(resumeSessionMatch[1], authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const stopSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/stop$/);
-    if (stopSessionMatch && method === "POST") {
-      const result = await handleStopSession(stopSessionMatch[1], authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const transitionSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/transition$/);
-    if (transitionSessionMatch && method === "POST") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/players" && method === "GET") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const scope = reqUrl.searchParams.get("scope");
+        const result = await handleGetPlayers(sessionId, scope, authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleTransitionStage(transitionSessionMatch[1], body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    const squadCompositionMatch = pathname.match(
-      /^\/api\/sessions\/([0-9a-fA-F-]+)\/squad-composition$/
-    );
-    if (squadCompositionMatch && method === "PATCH") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/players" && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleCreatePlayer(body, authHeader);
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUpdateSquadComposition(
-        squadCompositionMatch[1],
-        body,
-        authHeader
+      if (pathname === "/api/players/emergency-reset" && method === "POST") {
+        const result = await handleEmergencyRemoveStagedPlayers(authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const playerMatch = pathname.match(/^\/api\/players\/([0-9a-fA-F-]+)$/);
+      if (playerMatch && method === "PATCH") {
+        const playerId = playerMatch[1];
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUpdatePlayer(playerId, body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      if (playerMatch && method === "DELETE") {
+        const playerId = playerMatch[1];
+        const result = await handleDeletePlayer(playerId, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/pool-configurations" && method === "GET") {
+        const sessionId = reqUrl.searchParams.get("sessionId");
+        const result = await handleGetPoolConfigurations(sessionId);
+        reply(result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/pool-configurations" && method === "PUT") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUpdatePoolConfigurations(body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/sessions/new" && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleCreateAndStartNewSession(body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/sessions/reset-all" && method === "POST") {
+        const result = await handleResetEntireAuctionData(authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const startSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/start$/);
+      if (startSessionMatch && method === "POST") {
+        const result = await handleStartSession(startSessionMatch[1], authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const pauseSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/pause$/);
+      if (pauseSessionMatch && method === "POST") {
+        const result = await handlePauseSession(pauseSessionMatch[1], authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const resumeSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/resume$/);
+      if (resumeSessionMatch && method === "POST") {
+        const result = await handleResumeSession(resumeSessionMatch[1], authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const stopSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/stop$/);
+      if (stopSessionMatch && method === "POST") {
+        const result = await handleStopSession(stopSessionMatch[1], authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const transitionSessionMatch = pathname.match(/^\/api\/sessions\/([0-9a-fA-F-]+)\/transition$/);
+      if (transitionSessionMatch && method === "POST") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleTransitionStage(transitionSessionMatch[1], body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      const squadCompositionMatch = pathname.match(
+        /^\/api\/sessions\/([0-9a-fA-F-]+)\/squad-composition$/
       );
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/setup/settings" && method === "GET") {
-      const result = await handleGetSetupSettings();
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/setup/settings" && method === "PATCH") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (squadCompositionMatch && method === "PATCH") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUpdateSquadComposition(
+          squadCompositionMatch[1],
+          body,
+          authHeader
+        );
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUpdateSetupSettings(body, authHeader);
-      reply(result.status, result.body);
-      return;
-    }
-    if (pathname === "/api/setup/squad-composition" && method === "PATCH") {
-      let body;
-      try {
-        body = await parseBody(req);
-      } catch (err) {
-        reply(400, { error: err.message || "Invalid JSON body" });
+      if (pathname === "/api/setup/settings" && method === "GET") {
+        const result = await handleGetSetupSettings();
+        reply(result.status, result.body);
         return;
       }
-      const result = await handleUpdateSetupSquadComposition(body, authHeader);
-      reply(result.status, result.body);
-      return;
+      if (pathname === "/api/setup/settings" && method === "PATCH") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUpdateSetupSettings(body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      if (pathname === "/api/setup/squad-composition" && method === "PATCH") {
+        let body;
+        try {
+          body = await parseBody(req);
+        } catch (err) {
+          reply(400, { error: err.message || "Invalid JSON body" });
+          return;
+        }
+        const result = await handleUpdateSetupSquadComposition(body, authHeader);
+        reply(result.status, result.body);
+        return;
+      }
+      reply(404, {
+        error: "Not Found",
+        message: `API endpoint '${method} ${pathname}' does not exist on this server.`
+      });
+    } catch (err) {
+      console.error(`[API Router Error] Unhandled exception on ${method} ${pathname}:`, err);
+      reply(500, {
+        error: "Internal Server Error",
+        message: err.message || "An unexpected server error occurred."
+      });
     }
-    reply(404, {
-      error: "Not Found",
-      message: `API endpoint '${method} ${pathname}' does not exist on this server.`
-    });
-  } catch (err) {
-    console.error(`[API Router Error] Unhandled exception on ${method} ${pathname}:`, err);
-    reply(500, {
-      error: "Internal Server Error",
-      message: err.message || "An unexpected server error occurred."
-    });
-  }
+  });
+  await promise;
 }
 
 // src/server/vercelHandler.ts

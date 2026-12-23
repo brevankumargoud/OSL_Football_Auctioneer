@@ -119,37 +119,43 @@ export async function handleGetPlayers(
       'Pool B': 4000,
     };
 
-    if (sessionId) {
-      const { data: configsData, error: configsErr } = await readClient
-        .from('pool_configurations')
-        .select('pool_name, base_price')
-        .eq('session_id', sessionId);
-
-      if (!configsErr && Array.isArray(configsData)) {
-        for (const cfg of configsData) {
-          if (cfg.pool_name === 'Pool A' || cfg.pool_name === 'Pool B') {
-            poolBasePrices[cfg.pool_name] = Number(cfg.base_price);
-          }
+    const applyPoolConfigs = (configsData: any[] | null | undefined) => {
+      if (!Array.isArray(configsData)) return;
+      for (const cfg of configsData) {
+        if (cfg.pool_name === 'Pool A' || cfg.pool_name === 'Pool B') {
+          poolBasePrices[cfg.pool_name] = Number(cfg.base_price);
         }
       }
-    }
+    };
 
-    // Staging scope: returns reusable Auction Setup roster from public.staging_players
+    // Staging scope: run pool_configurations and staging_players in parallel
     if (scope === 'staging') {
-      const { data: staged, error: stagedErr } = await readClient
-        .from('staging_players')
-        .select('*')
-        .order('created_at', { ascending: true })
-        .order('name', { ascending: true });
+      const [configsRes, stagedRes] = await Promise.all([
+        sessionId
+          ? readClient
+              .from('pool_configurations')
+              .select('pool_name, base_price')
+              .eq('session_id', sessionId)
+          : Promise.resolve({ data: null, error: null }),
+        readClient
+          .from('staging_players')
+          .select('*')
+          .order('created_at', { ascending: true })
+          .order('name', { ascending: true }),
+      ]);
 
-      if (stagedErr) {
+      if (!configsRes.error) {
+        applyPoolConfigs(configsRes.data);
+      }
+
+      if (stagedRes.error) {
         return {
           status: 500,
-          body: { error: `Database error querying staging players: ${stagedErr.message}` },
+          body: { error: `Database error querying staging players: ${stagedRes.error.message}` },
         };
       }
 
-      const mappedStaging = (staged || []).map((p: any, idx: number) => ({
+      const mappedStaging = (stagedRes.data || []).map((p: any, idx: number) => ({
         id: p.id,
         lotNumber: idx + 1,
         name: p.name,
@@ -173,16 +179,60 @@ export async function handleGetPlayers(
       };
     }
 
-    const { data: players, error: playersErr } = await serverSupabase
-      .from('players')
-      .select('*')
-      .order('created_at', { ascending: true })
-      .order('name', { ascending: true });
+    // Parallelize pool_configurations, session-filtered players, auction_lots, and team_squad_members
+    const [configsRes, playersRes, lotsRes, squadsRes] = await Promise.all([
+      sessionId
+        ? readClient
+            .from('pool_configurations')
+            .select('pool_name, base_price')
+            .eq('session_id', sessionId)
+        : Promise.resolve({ data: null, error: null }),
+      sessionId
+        ? serverSupabase
+            .from('players')
+            .select('*')
+            .eq('session_id', sessionId)
+            .order('created_at', { ascending: true })
+            .order('name', { ascending: true })
+        : serverSupabase
+            .from('players')
+            .select('*')
+            .order('created_at', { ascending: true })
+            .order('name', { ascending: true }),
+      sessionId
+        ? serverSupabase
+            .from('auction_lots')
+            .select(`
+              id,
+              player_id,
+              lot_number,
+              pool_at_draw,
+              outcome,
+              base_price,
+              final_price,
+              winning_team_id,
+              settled_at,
+              winning_team:teams!auction_lots_winning_team_id_fkey (name)
+            `)
+            .eq('session_id', sessionId)
+            .order('lot_number', { ascending: false })
+        : Promise.resolve({ data: null, error: null }),
+      sessionId
+        ? serverSupabase
+            .from('team_squad_members')
+            .select('player_id, team_id, acquisition_type, cost, team:teams(name)')
+            .eq('session_id', sessionId)
+        : Promise.resolve({ data: null, error: null }),
+    ]);
 
-    if (playersErr) {
+    if (!configsRes.error) {
+      applyPoolConfigs(configsRes.data);
+    }
+
+    if (playersRes.error) {
       return {
         status: 500,
-        body: { error: `Database error querying players: ${playersErr.message}` },
+        body: { error: `Database error querying players: ${playersRes.error.message}` },
       };
     }
 
@@ -190,32 +240,8 @@ export async function handleGetPlayers(
     const squadByPlayerId = new Map<string, any>();
 
     if (sessionId) {
-      const [lotsRes, squadsRes] = await Promise.all([
-        serverSupabase
-          .from('auction_lots')
-          .select(`
-            id,
-            player_id,
-            lot_number,
-            pool_at_draw,
-            outcome,
-            base_price,
-            final_price,
-            winning_team_id,
-            settled_at,
-            winning_team:teams!auction_lots_winning_team_id_fkey (name)
-          `)
-          .eq('session_id', sessionId)
-          .order('lot_number', { ascending: false }),
-        serverSupabase
-          .from('team_squad_members')
-          .select('player_id, team_id, acquisition_type, cost, team:teams(name)')
-          .eq('session_id', sessionId),
-      ]);
-
       if (!lotsRes.error && Array.isArray(lotsRes.data)) {
         for (const lot of lotsRes.data) {
-          // Ignore cancelled lots from terminated sessions; keep latest meaningful lot
           if (lot.outcome === 'cancelled') continue;
           if (!lotByPlayerId.has(lot.player_id)) {
             lotByPlayerId.set(lot.player_id, lot);
@@ -230,14 +256,24 @@ export async function handleGetPlayers(
       }
     }
 
-    const sessionScopedPlayers = sessionId
-      ? (players || []).filter(
-          (p: any) =>
-            p.session_id === sessionId ||
-            squadByPlayerId.has(p.id) ||
-            lotByPlayerId.has(p.id)
-        )
-      : players || [];
+    // Preserve rare cross-session player references (legacy sessions where players.session_id differs)
+    let sessionScopedPlayers = playersRes.data || [];
+    if (sessionId) {
+      const presentIds = new Set(sessionScopedPlayers.map((p: any) => p.id));
+      const missingIds = Array.from(
+        new Set([...squadByPlayerId.keys(), ...lotByPlayerId.keys()])
+      ).filter((id) => !presentIds.has(id));
+
+      if (missingIds.length > 0) {
+        const { data: extraPlayers } = await serverSupabase
+          .from('players')
+          .select('*')
+          .in('id', missingIds);
+        if (Array.isArray(extraPlayers) && extraPlayers.length > 0) {
+          sessionScopedPlayers = [...sessionScopedPlayers, ...extraPlayers];
+        }
+      }
+    }
 
     const mapped = sessionScopedPlayers.map((p: any, idx: number) => {
       const latestLot = lotByPlayerId.get(p.id);

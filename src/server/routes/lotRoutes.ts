@@ -1,5 +1,15 @@
 import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
+import { recordDbTiming } from '../timing.ts';
+
+async function timedDb<T>(fn: () => PromiseLike<T>): Promise<T> {
+  const t0 = performance.now();
+  try {
+    return await fn();
+  } finally {
+    recordDbTiming(performance.now() - t0);
+  }
+}
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -81,40 +91,27 @@ export async function handleDrawNextPlayer(
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
 
   try {
-    // 3. Inspect Session
-    const { data: session, error: sessionErr } = await client
-      .from('auction_sessions')
-      .select('id, status, active_stage, active_lot_id, is_live_started')
-      .eq('id', sessionId)
-      .single();
-
-    if (sessionErr || !session) {
-      return {
-        status: 404,
-        body: { error: `Auction session not found: ${sessionErr?.message || sessionId}` },
-      };
-    }
-
-    if (session.status === 'completed') {
-      return {
-        status: 400,
-        body: { error: 'Auction session is completed. No further lots can be drawn.' },
-      };
-    }
-
-    if (session.status === 'paused') {
-      return {
-        status: 400,
-        body: { error: 'Auction session is currently paused. Resume the session before drawing another player.' },
-      };
-    }
-
-    // If session is still in draft or setup, automatically activate session via osl_start_session
-    if (session.status === 'draft' || session.status === 'setup') {
-      console.log(`[LotRoutes] Auto-activating auction session ${sessionId} via osl_start_session...`);
-      const { error: startErr } = await client.rpc('osl_start_session', {
+    // 3. Execute Authoritative PostgreSQL Draw Function directly (eliminates redundant pre-flight session/lot SELECTs)
+    let { data: drawResult, error: drawErr } = await timedDb(() =>
+      client.rpc('osl_draw_next_player', {
         p_session_id: sessionId,
-      });
+      })
+    );
+
+    let autoStartedSession: any = null;
+
+    // Preserve draft/setup auto-activation behavior ONLY when the RPC reports a non-live draft/setup session
+    if (
+      drawErr &&
+      typeof drawErr.message === 'string' &&
+      /Current status:\s*(draft|setup)/i.test(drawErr.message)
+    ) {
+      console.log(`[LotRoutes] Auto-activating auction session ${sessionId} via osl_start_session...`);
+      const { error: startErr } = await timedDb(() =>
+        client.rpc('osl_start_session', {
+          p_session_id: sessionId,
+        })
+      );
 
       if (startErr) {
         console.error('[LotRoutes] Failed to auto-start session:', startErr);
@@ -123,43 +120,34 @@ export async function handleDrawNextPlayer(
           body: { error: `Failed to activate auction session: ${startErr.message}` },
         };
       }
+
+      const [retryRes, sessRes] = await timedDb(() =>
+        Promise.all([
+          client.rpc('osl_draw_next_player', { p_session_id: sessionId }),
+          client.from('auction_sessions').select('*').eq('id', sessionId).single(),
+        ])
+      );
+      drawResult = retryRes.data;
+      drawErr = retryRes.error;
+      autoStartedSession = sessRes.data || null;
     }
-
-    // 4. Guard against duplicate active lots: check if a lot is already on the block
-    const { data: activeLots, error: activeErr } = await client
-      .from('auction_lots')
-      .select('id, lot_number')
-      .eq('session_id', sessionId)
-      .eq('outcome', 'active')
-      .limit(1);
-
-    if (activeErr) {
-      return {
-        status: 500,
-        body: { error: `Database error checking active lots: ${activeErr.message}` },
-      };
-    }
-
-    if (activeLots && activeLots.length > 0) {
-      return {
-        status: 409,
-        body: {
-          error: `An active lot (Lot #${activeLots[0].lot_number}) is currently on the auction block. Settle or cancel it before drawing another player.`,
-          code: 'ACTIVE_LOT_EXISTS',
-          lotId: activeLots[0].id,
-        },
-      };
-    }
-
-    // 5. Execute Authoritative PostgreSQL Draw Function
-    const { data: drawResult, error: drawErr } = await client.rpc('osl_draw_next_player', {
-      p_session_id: sessionId,
-    });
 
     if (drawErr) {
       console.error('[LotRoutes] Error executing osl_draw_next_player:', drawErr);
       const msg = drawErr.message || 'Database error executing player draw.';
 
+      if (/not found/i.test(msg)) {
+        return {
+          status: 404,
+          body: { error: msg },
+        };
+      }
+      if (/completed|paused/i.test(msg)) {
+        return {
+          status: 400,
+          body: { error: msg },
+        };
+      }
       if (msg.includes('Pool exhaustion')) {
         return {
           status: 400,
@@ -193,24 +181,26 @@ export async function handleDrawNextPlayer(
       };
     }
 
-    // 6. Fetch complete created active lot with athlete dossier
-    const { data: lotRecord, error: fetchErr } = await client
-      .from('auction_lots')
-      .select(`
-        id,
-        session_id,
-        lot_number,
-        pool_at_draw,
-        outcome,
-        base_price,
-        current_bid,
-        leading_team_id,
-        drawn_at,
-        player:players (*),
-        leading_team:teams!auction_lots_leading_team_id_fkey (*)
-      `)
-      .eq('id', lotId)
-      .single();
+    // 4. Hydrate complete created active lot with athlete dossier
+    const { data: lotRecord, error: fetchErr } = await timedDb(() =>
+      client
+        .from('auction_lots')
+        .select(`
+          id,
+          session_id,
+          lot_number,
+          pool_at_draw,
+          outcome,
+          base_price,
+          current_bid,
+          leading_team_id,
+          drawn_at,
+          player:players (*),
+          leading_team:teams!auction_lots_leading_team_id_fkey (*)
+        `)
+        .eq('id', lotId)
+        .single()
+    );
 
     if (fetchErr || !lotRecord) {
       console.warn('[LotRoutes] Lot created but failed to hydrate full record:', fetchErr);
@@ -218,6 +208,7 @@ export async function handleDrawNextPlayer(
         status: 201,
         body: {
           status: 'success',
+          session: autoStartedSession,
           lot: {
             id: lotId,
             sessionId,
@@ -234,6 +225,7 @@ export async function handleDrawNextPlayer(
       status: 201,
       body: {
         status: 'success',
+        session: autoStartedSession,
         lot: mapLotToResponse(lotRecord),
       },
     };
@@ -527,67 +519,35 @@ export async function handleMarkLotSold(
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
 
   try {
-    // 3. Inspect lot record
-    const { data: lot, error: lotErr } = await client
-      .from('auction_lots')
-      .select('id, session_id, outcome, current_bid, leading_team_id')
-      .eq('id', lotId)
-      .single();
-
-    if (lotErr || !lot) {
-      return {
-        status: 404,
-        body: { error: `Lot not found: ${lotErr?.message || lotId}` },
-      };
-    }
-
-    if (lot.outcome === 'sold') {
-      return {
-        status: 200,
-        body: { status: 'already_settled', lotId },
-      };
-    }
-
-    if (lot.outcome !== 'active') {
-      return {
-        status: 400,
-        body: { error: `Cannot settle lot: Lot ${lotId} is not active (Outcome: ${lot.outcome}).` },
-      };
-    }
-
-    // 4. Strictly require an existing recorded leading bid; never fabricate a bid on settlement
-    if (!lot.leading_team_id) {
-      return {
-        status: 400,
-        body: {
-          error: 'Cannot mark lot sold: No valid bid has been recorded for this lot. Use Mark Unsold if no team bid.',
-          code: 'NO_VALID_BID',
-        },
-      };
-    }
-
-    if (lot.leading_team_id !== winningTeamId || Number(lot.current_bid) !== finalPrice) {
-      return {
-        status: 400,
-        body: {
-          error: 'Bidding mismatch: Winning team and final price must match the recorded leading bid.',
-          code: 'BID_MISMATCH',
-        },
-      };
-    }
-
-    // 5. Execute Authoritative PostgreSQL Settlement Function
-    const { data: soldResult, error: soldErr } = await client.rpc('osl_mark_lot_sold', {
-      p_lot_id: lotId,
-      p_winning_team_id: winningTeamId,
-      p_final_price: finalPrice,
-    });
+    // 3. Execute Authoritative PostgreSQL Settlement Function directly
+    // (osl_mark_lot_sold locks FOR UPDATE and validates outcome, leading_team_id, current_bid & bids table)
+    const { data: soldResult, error: soldErr } = await timedDb(() =>
+      client.rpc('osl_mark_lot_sold', {
+        p_lot_id: lotId,
+        p_winning_team_id: winningTeamId,
+        p_final_price: finalPrice,
+      })
+    );
 
     if (soldErr) {
       console.error('[LotRoutes] Error executing osl_mark_lot_sold:', soldErr);
+      const msg = soldErr.message || 'Database error settling lot as sold.';
+      const status = /not found/i.test(msg) ? 404 : 400;
+      const code = msg.includes('No bids were placed')
+        ? 'NO_VALID_BID'
+        : msg.includes('Bidding mismatch')
+        ? 'BID_MISMATCH'
+        : undefined;
       return {
-        status: 400,
-        body: { error: soldErr.message || 'Database error settling lot as sold.' },
+        status,
+        body: code ? { error: msg, code } : { error: msg },
+      };
+    }
+
+    if (soldResult?.status === 'already_settled') {
+      return {
+        status: 200,
+        body: { status: 'already_settled', lotId, result: soldResult },
       };
     }
 
@@ -645,44 +605,28 @@ export async function handleMarkLotUnsold(
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
 
   try {
-    // 3. Inspect lot record
-    const { data: lot, error: lotErr } = await client
-      .from('auction_lots')
-      .select('id, session_id, outcome, leading_team_id')
-      .eq('id', lotId)
-      .single();
-
-    if (lotErr || !lot) {
-      return {
-        status: 404,
-        body: { error: `Lot not found: ${lotErr?.message || lotId}` },
-      };
-    }
-
-    if (lot.outcome === 'unsold') {
-      return {
-        status: 200,
-        body: { status: 'already_unsold', lotId },
-      };
-    }
-
-    if (lot.outcome !== 'active') {
-      return {
-        status: 400,
-        body: { error: `Cannot mark lot unsold: Lot ${lotId} is not active (Outcome: ${lot.outcome}).` },
-      };
-    }
-
-    // 4. Execute Authoritative PostgreSQL Unsold Function
-    const { data: unsoldResult, error: unsoldErr } = await client.rpc('osl_mark_lot_unsold', {
-      p_lot_id: lotId,
-    });
+    // 3. Execute Authoritative PostgreSQL Unsold Function directly
+    // (osl_mark_lot_unsold locks FOR UPDATE and validates outcome and zero bids)
+    const { data: unsoldResult, error: unsoldErr } = await timedDb(() =>
+      client.rpc('osl_mark_lot_unsold', {
+        p_lot_id: lotId,
+      })
+    );
 
     if (unsoldErr) {
       console.error('[LotRoutes] Error executing osl_mark_lot_unsold:', unsoldErr);
+      const msg = unsoldErr.message || 'Database error marking lot unsold.';
+      const status = /not found/i.test(msg) ? 404 : 400;
       return {
-        status: 400,
-        body: { error: unsoldErr.message || 'Database error marking lot unsold.' },
+        status,
+        body: { error: msg },
+      };
+    }
+
+    if (unsoldResult?.status === 'already_unsold') {
+      return {
+        status: 200,
+        body: { status: 'already_unsold', lotId, result: unsoldResult },
       };
     }
 
@@ -757,11 +701,13 @@ export async function handleRecordBid(
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
 
   try {
-    const { data: bidResult, error: bidErr } = await client.rpc('osl_record_bid', {
-      p_lot_id: lotId,
-      p_team_id: teamId,
-      p_amount: amount,
-    });
+    const { data: bidResult, error: bidErr } = await timedDb(() =>
+      client.rpc('osl_record_bid', {
+        p_lot_id: lotId,
+        p_team_id: teamId,
+        p_amount: amount,
+      })
+    );
 
     if (bidErr) {
       console.error('[LotRoutes] Error executing osl_record_bid:', bidErr);
@@ -771,11 +717,29 @@ export async function handleRecordBid(
       };
     }
 
+    const bidAmount = Number(bidResult?.amount ?? amount);
+    const leadingTeamName = String(bidResult?.leading_team || '');
+    const bidEntry = bidResult?.bid_id
+      ? {
+          id: String(bidResult.bid_id),
+          bidAmount,
+          teamName: leadingTeamName,
+          timestamp: new Date().toLocaleTimeString('en-IN', { hour12: false }),
+        }
+      : null;
+
     return {
       status: 200,
       body: {
         status: 'success',
         result: bidResult,
+        bid: bidEntry,
+        activeLotUpdate: {
+          lotId,
+          currentBid: bidAmount,
+          leadingTeamId: teamId,
+          leadingTeamName: leadingTeamName || null,
+        },
       },
     };
   } catch (err: any) {
@@ -822,9 +786,11 @@ export async function handleUndoLastBid(
   const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
 
   try {
-    const { data: undoResult, error: undoErr } = await client.rpc('osl_undo_last_bid', {
-      p_lot_id: lotId,
-    });
+    const { data: undoResult, error: undoErr } = await timedDb(() =>
+      client.rpc('osl_undo_last_bid', {
+        p_lot_id: lotId,
+      })
+    );
 
     if (undoErr) {
       console.error('[LotRoutes] Error executing osl_undo_last_bid:', undoErr);
@@ -834,11 +800,27 @@ export async function handleUndoLastBid(
       };
     }
 
+    let restoredTeamName: string | null = null;
+    const restoredTeamId: string | null = undoResult?.restored_team_id || null;
+    if (restoredTeamId) {
+      const { data: teamRow } = await timedDb(() =>
+        client.from('teams').select('name').eq('id', restoredTeamId).single()
+      );
+      restoredTeamName = teamRow?.name || null;
+    }
+
     return {
       status: 200,
       body: {
         status: 'success',
         result: undoResult,
+        activeLotUpdate: {
+          lotId,
+          undoneBidId: undoResult?.undone_bid_id || null,
+          currentBid: Number(undoResult?.restored_amount ?? 0),
+          leadingTeamId: restoredTeamId,
+          leadingTeamName: restoredTeamName,
+        },
       },
     };
   } catch (err: any) {

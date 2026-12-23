@@ -43,15 +43,9 @@ export interface ActiveLotDetails {
 
 export const auctionService = {
   /**
-   * Retrieves the currently active lot from the backend API.
-   * Scoped to the specified auction session ID.
-   * Returns null if no lot is currently on the auction block.
+   * Retrieves the consolidated auction bootstrap payload in a single HTTP request.
    */
-  async getActiveLot(sessionId: string): Promise<ActiveLotDetails | null> {
-    if (!sessionId) {
-      throw new Error('sessionId is required to query active lot.');
-    }
-
+  async getBootstrap(): Promise<any> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -61,9 +55,32 @@ export const auctionService = {
       headers['Authorization'] = `Bearer ${session.access_token}`;
     }
 
-    const res = await fetch(`/api/lots/active?sessionId=${encodeURIComponent(sessionId)}`, {
+    const res = await fetch('/api/bootstrap', {
       method: 'GET',
       headers,
+    });
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to load auction bootstrap state: HTTP ${res.status}`);
+    }
+
+    return await res.json();
+  },
+
+  /**
+   * Retrieves the currently active lot from the backend API.
+   * Scoped to the specified auction session ID.
+   * Returns null if no lot is currently on the auction block.
+   */
+  async getActiveLot(sessionId: string): Promise<ActiveLotDetails | null> {
+    if (!sessionId) {
+      throw new Error('sessionId is required to query active lot.');
+    }
+
+    const res = await fetch(`/api/lots/active?sessionId=${encodeURIComponent(sessionId)}`, {
+      method: 'GET',
+      headers: { 'Content-Type': 'application/json' },
     });
 
     if (!res.ok) {
@@ -79,7 +96,7 @@ export const auctionService = {
    * Triggers the atomic random player draw for the specified auction session.
    * Requires an authenticated administrator token.
    */
-  async drawNextPlayer(sessionId: string): Promise<ActiveLotDetails> {
+  async drawNextPlayer(sessionId: string): Promise<{ lot: ActiveLotDetails; session?: DbAuctionSession | null }> {
     if (!sessionId) {
       throw new Error('sessionId is required to execute player draw.');
     }
@@ -111,7 +128,10 @@ export const auctionService = {
       throw new Error('Backend response did not include a valid active lot object.');
     }
 
-    return data.lot as ActiveLotDetails;
+    return {
+      lot: data.lot as ActiveLotDetails,
+      session: (data.session as DbAuctionSession) || null,
+    };
   },
 
   /**
@@ -194,7 +214,17 @@ export const auctionService = {
     lotId: string,
     teamId: string,
     amount: number
-  ): Promise<{ status: string; result: any }> {
+  ): Promise<{
+    status: string;
+    result: any;
+    bid?: BidHistoryEntry | null;
+    activeLotUpdate?: {
+      lotId: string;
+      currentBid: number;
+      leadingTeamId: string;
+      leadingTeamName: string | null;
+    };
+  }> {
     if (!lotId) throw new Error('lotId is required to record bid.');
     if (!teamId) throw new Error('teamId is required.');
     if (!amount || amount <= 0) throw new Error('Valid bid amount is required.');
@@ -228,7 +258,17 @@ export const auctionService = {
   /**
    * Atomically reverses the most recently recorded bid on the active lot via POST /api/lots/:id/undo-bid.
    */
-  async undoLastBid(lotId: string): Promise<{ status: string; result: any }> {
+  async undoLastBid(lotId: string): Promise<{
+    status: string;
+    result: any;
+    activeLotUpdate?: {
+      lotId: string;
+      undoneBidId: string | null;
+      currentBid: number;
+      leadingTeamId: string | null;
+      leadingTeamName: string | null;
+    };
+  }> {
     if (!lotId) throw new Error('lotId is required to undo last bid.');
 
     const headers: Record<string, string> = {
