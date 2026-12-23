@@ -37,3 +37,28 @@ All RPCs are `SECURITY DEFINER`, require `is_auction_admin()`, and pin `SET sear
   - Other counts → balanced rows using `columnsPerRow = count <= 2 ? 2 : 3`
 - Each desktop row uses `flex justify-center gap-2.5` with equal card width `calc((100% - (cols - 1) * gap) / cols)`. Because the shorter second row is centered with identical card width and gap, cards in Row 2 mathematically center beneath the gaps between Row 1 cards (both 2+1 and 3+2!).
 - Below `sm` breakpoint, cards gracefully wrap/stack for readability without horizontal overflow.
+
+---
+
+# Design — Phase 1 Performance Audit & Optimization Architecture
+
+Full evidence and sequence diagrams live in [performance-audit.md](engineering-notes/performance-audit.md).
+
+## 5. Identified Core Bottlenecks (Code-Verified)
+- **Full 9-request reload waterfall:** `AuctionContext.loadDatabaseData()` fetches `GET /api/sessions/active` followed sequentially by 8 parallel requests (`balances`, `squads`, `lots/active`, `players`, `players?scope=staging`, `lots/history`, `pool-configurations`, `setup/settings`) and is called after nearly every mutation (`drawNextPlayer`, `markLotSold`, `markLotUnsold`, player CRUD).
+- **Double remote auth check + triple DB admin check:** `verifyUserAuth()` (`src/server/auth.ts`) calls `auth.getUser(token)` + `rpc('is_auction_admin')` sequentially on every admin request; RPCs call `is_auction_admin()` again internally.
+- **Redundant pre-flight queries & separate hydration:** `handleDrawNextPlayer` makes 7 sequential Supabase calls; `handleMarkLotSold` / `handleMarkLotUnsold` pre-read `auction_lots` before RPCs that lock and re-validate the same row.
+- **Two-round-trip bid / undo:** `recordBid` and `undoLastBid` await the RPC and then call `GET /api/lots/active`.
+- **Unfiltered `players` scan & 3× `pool_configurations` fetch:** `handleGetPlayers` executes `SELECT * FROM players` without a `session_id` filter in 3 sequential phases.
+
+## 6. Target Optimized Architecture (Phase 2)
+- **Authoritative single-round-trip mutations:**
+  - `POST /api/lots/draw` returns hydrated lot (and updated session if auto-started); client calls `SET_ACTIVE_LOT` directly (10 → 1 request).
+  - `POST /api/lots/:id/bid` and `/undo-bid` return updated lot snapshot/bid entry; client patches active lot directly (2 → 1 request).
+  - `POST /api/lots/:id/sold` and `/unsold` remove redundant pre-flight reads and return compact authoritative deltas (balance row, player status, history/queue entry); client updates state directly without `loadDatabaseData(true)` (10 → 1 request).
+  - Player CRUD returns authoritative staged player row; client updates `stagingPlayers` directly (10 → 1 request).
+- **Short-TTL server-side auth cache (`src/server/auth.ts`):** Cache verified `(userId, isAdmin, isCaptain, captainTeamId)` by SHA-256 token hash for 15–30s (capped by token `exp`). PG RPCs remain defense-in-depth enforcing `is_auction_admin()` directly in SQL.
+- **Consolidated `GET /api/bootstrap`:** Single parallel server-side fetch returning session, balances, squads, active lot, players, staging players, history, pool configs (once), and setup settings for initial load/manual refresh (9 → 1 HTTP request).
+- **SQL & query fixes:** Filter `players` by `session_id` and parallelize `handleGetPlayers` queries; evaluate composite indexes via `EXPLAIN ANALYZE` in Phase 2.
+- **Frontend rendering hygiene:** Gate `AuctionProvider` fetch on authentication (skip on `/login`), memoize `AuctionContext` value and `LiveAuctionRoom` derived arrays/maps.
+- **Instrumentation:** Lightweight `Server-Timing` header (`auth`, `db`, `total`) + structured JSON timing logs + dev `performance.mark/measure` hooks.

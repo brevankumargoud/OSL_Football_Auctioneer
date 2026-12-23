@@ -12,3 +12,21 @@
 | Live Auctioneer Controls team cards | Completed | Compact cards with exact 3 (2+1), 4 (2+2), 5 (3+2), and 6 (3+3) centered layouts |
 | Automated tests & production build | Completed | 15/15 unit tests passing; `tsc && vite build && node scripts/build-api.mjs` passed with 0 errors |
 | Live browser verification | Manual Pending | Not executed against live Supabase DB because migration `019` has not been applied to production yet |
+
+---
+
+# Task Status — Performance Audit & Optimization
+
+| Phase / Task | Status | Notes |
+| --- | --- | --- |
+| Phase 1: Architecture & End-to-End Trace | Completed | Frontend, backend, Vercel adapter, and DB schema/migrations `001`–`021` traced |
+| Phase 1: Bottleneck Analysis & Design | Completed | 10 confirmed + 4 suspected bottlenecks documented in `docs/engineering-notes/performance-audit.md` |
+| Phase 1: Documentation & Phase 2 Breakdown | Completed | Updated `Requirements.md`, `Design.md`, `Tasks.md`, `Context.md`, `task_status.md`; zero code/schema changes |
+| `PERF-01` – `PERF-05` (P0 Live Auction Path) | Completed | Instrumentation (`Server-Timing` + `perfMonitor`), 20s auth cache, 1-RT bid/undo/draw/sold/unsold |
+| `PERF-06` – `PERF-08` (P1 Operations & Fan-Out) | Completed | `GET /api/players` SQL filter + parallel, player CRUD targeted sync, `GET /api/bootstrap` |
+| `PERF-09` (P1 Region Co-location Check) | Manual Pending | Verify Vercel function region matches Supabase DB region in production dashboards |
+| `PERF-10` (P2 Composite DB Indexes) | SQL Ready | Created `database/migrations/022_performance_indexes.sql` for manual apply post `EXPLAIN ANALYZE` |
+| `PERF-11` – `PERF-12` (P2 Auth Gate & Memoization) | Completed | Gated `AuctionProvider` on auth (`/login` = 0 calls); memoized context & `LiveAuctionRoom` |
+| `PERF-13` (P2 Squad Nested Bids) | Deferred | Preserved nested `bids` for synchronous `PlayerDossierModal`; lazy-load only if payload grows |
+| `PERF-14` (P3 Public GET Cleanup) | Completed | Removed unused `authService.getSession()` on public GET helpers |
+| Live Production Benchmarks & Deploy | Manual Pending | Requires deployment + Chrome DevTools `Server-Timing` verification over 10 trials |

@@ -121,8 +121,9 @@ export const teamService = {
    */
   async getActiveSession(): Promise<DbAuctionSession | null> {
     try {
-      const headers = await getAuthHeaders();
-      const res = await fetch(`${API_BASE_URL}/api/sessions/active`, { headers });
+      const res = await fetch(`${API_BASE_URL}/api/sessions/active`, {
+        headers: { 'Content-Type': 'application/json' },
+      });
 
       if (res.status === 404) {
         return null;
@@ -151,10 +152,9 @@ export const teamService = {
     }
 
     try {
-      const headers = await getAuthHeaders();
       const res = await fetch(
         `${API_BASE_URL}/api/teams/balances?sessionId=${encodeURIComponent(sessionId)}`,
-        { headers }
+        { headers: { 'Content-Type': 'application/json' } }
       );
 
       if (!res.ok) {
@@ -183,12 +183,11 @@ export const teamService = {
     }
 
     try {
-      const headers = await getAuthHeaders();
       const url = teamId
         ? `${API_BASE_URL}/api/teams/squads?sessionId=${encodeURIComponent(sessionId)}&teamId=${encodeURIComponent(teamId)}`
         : `${API_BASE_URL}/api/teams/squads?sessionId=${encodeURIComponent(sessionId)}`;
 
-      const res = await fetch(url, { headers });
+      const res = await fetch(url, { headers: { 'Content-Type': 'application/json' } });
 
       if (!res.ok) {
         const errorBody = await res.json().catch(() => ({}));

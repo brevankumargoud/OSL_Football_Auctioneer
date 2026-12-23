@@ -158,4 +158,49 @@ export type AuctionAction =
   | {
       type: 'SET_ACTIVE_LOT';
       payload: ActiveLotDetails | null;
+    }
+  | {
+      type: 'APPLY_SESSION_STARTED';
+      payload: {
+        activePool: ActiveAuctionPool;
+        isLiveAuctionStarted: boolean;
+      };
+    }
+  | {
+      type: 'APPLY_BID_RECORDED';
+      payload: {
+        lotId: string;
+        currentBid: number;
+        leadingTeamId: string;
+        leadingTeamName: string | null;
+        bid: BidHistoryEntry | null;
+      };
+    }
+  | {
+      type: 'APPLY_BID_UNDONE';
+      payload: {
+        lotId: string;
+        undoneBidId: string | null;
+        currentBid: number;
+        leadingTeamId: string | null;
+        leadingTeamName: string | null;
+      };
+    }
+  | {
+      type: 'APPLY_LOT_SOLD';
+      payload: {
+        lot: ActiveLotDetails;
+        winningTeamId: string;
+        winningTeamName: string;
+        finalPrice: number;
+        historyItem: AuctionHistoryItem;
+      };
+    }
+  | {
+      type: 'APPLY_LOT_UNSOLD';
+      payload: {
+        lot: ActiveLotDetails;
+        historyItem: AuctionHistoryItem;
+        addToUnsoldQueuePlayerId?: string | null;
+      };
     };

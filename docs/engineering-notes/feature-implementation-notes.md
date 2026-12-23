@@ -55,3 +55,8 @@
   - `unsold_final` / `concluded`: Both reserves **released (₹0)**.
 - **Pool-wise Reserve Display**: Live team cards now display `A: ₹X` and `B: ₹Y` right beneath Purse / Reserve, with tooltips showing exact slot math or release status.
 - **Full Circular Logo Rendering (`src/components/TeamLogo.tsx`)**: Added `imageFit?: 'contain' | 'cover'` (default `'contain'`). Circular team logos in `LiveAuctionRoom.tsx` and `TeamsSquads.tsx` now pass `imageFit="cover" paddingClass="p-0"` so uploaded logos fill 100% of the circular frame with zero rectangular corners. Individual player/captain photos unchanged.
+
+## Phase 2 Performance Optimization (2026-12-23)
+- Implemented `PERF-01`–`PERF-08`, `PERF-11`–`PERF-12`, `PERF-14`; prepared `database/migrations/022_performance_indexes.sql` (`PERF-10`); documented manual region check (`PERF-09`) and deferred squad bid lazy-load (`PERF-13`).
+- Collapsed **10-request** draw/sold/unsold/player-CRUD flows → **1 request**, **2-request** bid/undo flows → **1 request**, **9-request** bootstrap/refresh → **1 request (`GET /api/bootstrap`)**, and `/login` mount requests → **0**.
+- Full details: [performance-optimization-results.md](performance-optimization-results.md).
