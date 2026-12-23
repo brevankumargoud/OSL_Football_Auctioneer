@@ -25,6 +25,8 @@ export interface DbTeam {
   captain_name: string;
   captain_role: PlayerRole;
   captain_photo_path?: string | null;
+  logo_path?: string | null;
+  is_active?: boolean;
   initial_purse: number;
   created_at: string;
   updated_at: string;
@@ -42,6 +44,7 @@ export interface DbAuctionSession {
   min_squad_size?: number;
   min_pool_a_players?: number | null;
   min_pool_b_players?: number;
+  exact_pool_a_allocation?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -120,6 +123,8 @@ export interface DbTeamPurseBalance {
   squad_count: number;
   is_purse_valid: boolean;
   captain_photo_path?: string | null;
+  logo_path?: string | null;
+  is_active?: boolean;
 }
 
 export interface DbSquadMember {
@@ -144,6 +149,7 @@ export interface DbSquadMemberWithDetails extends Omit<DbSquadMember, 'team'> {
     id: string;
     name: string;
     short_code: string;
+    logo_path?: string | null;
   } | null;
 }
 

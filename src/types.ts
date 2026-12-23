@@ -43,6 +43,9 @@ export interface Team {
   captainRole: PlayerRole;
   captainPhotoPath?: string | null;
   captainPhotoUrl?: string;
+  logoPath?: string | null;
+  logoUrl?: string;
+  isActive?: boolean;
   initialPurse: number;
   spentPurse: number;
   remainingPurse: number;

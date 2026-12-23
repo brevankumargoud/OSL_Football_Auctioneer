@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
 import { useToast } from '../context/ToastContext';
 import { ResetAuctionDataModal } from '../components/ResetAuctionDataModal';
+import { TeamLogo } from '../components/TeamLogo';
+import { getResponsiveTeamGridClass } from '../utils/teamCardLayout';
 
 export const AuctionDashboard: React.FC = () => {
   const { state, activeSession, isLoading } = useAuction();
@@ -284,11 +286,11 @@ export const AuctionDashboard: React.FC = () => {
               Team budgets and rosters will appear here once the auction session is started from Auction Setup.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4">
+            <div className={`grid ${getResponsiveTeamGridClass(state.teams.length)} gap-4`}>
             {state.teams.map((team) => {
               const spentPercent = Math.min(
                 100,
-                Math.round((team.spentPurse / team.initialPurse) * 100)
+                team.initialPurse > 0 ? Math.round((team.spentPurse / team.initialPurse) * 100) : 0
               );
               return (
                 <div
@@ -296,16 +298,25 @@ export const AuctionDashboard: React.FC = () => {
                   className="bg-surface-subtle p-5 rounded-lg border border-surface-border flex flex-col justify-between gap-4 hover-card-elevate transition-all duration-150"
                 >
                   <div>
-                    <div className="flex items-start justify-between">
-                      <div>
-                        <h3 className="font-headline text-xl font-bold text-primary uppercase leading-tight">
-                          {team.name}
-                        </h3>
-                        <span className="font-mono text-xs text-on-surface-muted">
-                          Starting: ₹{team.initialPurse.toLocaleString('en-IN')}
-                        </span>
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <TeamLogo
+                          logoUrl={team.logoUrl}
+                          teamName={team.name}
+                          shortCode={team.shortCode}
+                          sizeClass="w-10 h-10"
+                          textClass="text-xs"
+                        />
+                        <div className="min-w-0">
+                          <h3 className="font-headline text-lg font-bold text-primary uppercase leading-tight truncate">
+                            {team.name}
+                          </h3>
+                          <span className="font-mono text-xs text-on-surface-muted">
+                            Starting: ₹{team.initialPurse.toLocaleString('en-IN')}
+                          </span>
+                        </div>
                       </div>
-                      <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-surface-border text-primary">
+                      <span className="font-mono text-xs font-semibold px-2 py-0.5 rounded bg-surface-border text-primary shrink-0">
                         {team.squadCount} Players
                       </span>
                     </div>

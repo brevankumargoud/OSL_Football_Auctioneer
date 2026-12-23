@@ -33,7 +33,7 @@ function mapLotToResponse(lot: any) {
           role: lot.player.role,
           roleDetail: lot.player.role_detail || lot.player.role,
           pool: lot.player.pool,
-          dept: lot.player.dept || 'OSL Athlete',
+          dept: lot.player.dept || 'OSL Player',
           photoUrl: lot.player.photo_url || '',
           photoPath: lot.player.photo_path || null,
           isCaptain: Boolean(lot.player.is_captain),

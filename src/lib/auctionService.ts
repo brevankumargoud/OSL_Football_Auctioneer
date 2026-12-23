@@ -560,6 +560,7 @@ export const auctionService = {
     minSquadSize: number;
     minPoolAPlayers: number | null;
     minPoolBPlayers: number;
+    exactPoolAAllocation?: boolean;
   }> {
     const res = await fetch('/api/setup/settings', {
       method: 'GET',
@@ -574,6 +575,7 @@ export const auctionService = {
       minSquadSize: number;
       minPoolAPlayers: number | null;
       minPoolBPlayers: number;
+      exactPoolAAllocation?: boolean;
     };
   },
 
@@ -608,6 +610,7 @@ export const auctionService = {
       minSquadSize: number;
       minPoolAPlayers: number | null;
       minPoolBPlayers: number;
+      exactPoolAAllocation?: boolean;
     }
   ): Promise<DbAuctionSession | null> {
     if (!sessionId) throw new Error('sessionId is required to update squad composition.');
@@ -637,10 +640,12 @@ export const auctionService = {
     minSquadSize: number;
     minPoolAPlayers: number | null;
     minPoolBPlayers: number;
+    exactPoolAAllocation?: boolean;
   }): Promise<{
     minSquadSize: number;
     minPoolAPlayers: number | null;
     minPoolBPlayers: number;
+    exactPoolAAllocation?: boolean;
   }> {
     const session = await authService.getSession();
     const token = session?.access_token;
@@ -665,6 +670,7 @@ export const auctionService = {
       minSquadSize: number;
       minPoolAPlayers: number | null;
       minPoolBPlayers: number;
+      exactPoolAAllocation?: boolean;
     };
   },
 

@@ -20,6 +20,7 @@ const squadCompositionSchema = z.object({
     .number({ message: 'Minimum Players from Pool B must be a valid integer.' })
     .int('Minimum Players from Pool B must be a whole number.')
     .nonnegative('Minimum Players from Pool B must be zero or greater.'),
+  exactPoolAAllocation: z.boolean().optional().default(false),
 });
 
 const transitionStageSchema = z.object({
@@ -260,7 +261,7 @@ export async function handleGetSetupSettings(): Promise<{ status: number; body: 
   try {
     const { data, error } = await serverSupabase
       .from('auction_setup_settings')
-      .select('initial_purse_per_team, min_squad_size, min_pool_a_players, min_pool_b_players, updated_at')
+      .select('initial_purse_per_team, min_squad_size, min_pool_a_players, min_pool_b_players, exact_pool_a_allocation, updated_at')
       .eq('id', 'default')
       .single();
 
@@ -281,6 +282,7 @@ export async function handleGetSetupSettings(): Promise<{ status: number; body: 
             ? null
             : Number(data.min_pool_a_players),
         minPoolBPlayers: Number(data?.min_pool_b_players ?? 0),
+        exactPoolAAllocation: Boolean(data?.exact_pool_a_allocation),
         updatedAt: data?.updated_at || null,
       },
     };
@@ -508,7 +510,7 @@ export async function handleResetEntireAuctionData(
       body: {
         status: 'success',
         freshSessionId,
-        teamsResetCount: Number(data?.teams_reset_count ?? 5),
+        teamsResetCount: Number(data?.teams_reset_count ?? 0),
         deletedPhotoCount: pathsToDelete.length,
         storageCleanupComplete: true,
       },
@@ -566,6 +568,7 @@ export async function handleUpdateSquadComposition(
       p_min_squad_size: parsed.data.minSquadSize,
       p_min_pool_a_players: parsed.data.minPoolAPlayers,
       p_min_pool_b_players: parsed.data.minPoolBPlayers,
+      p_exact_pool_a_allocation: Boolean(parsed.data.exactPoolAAllocation),
     });
 
     if (error) {
@@ -640,6 +643,7 @@ export async function handleUpdateSetupSquadComposition(
       p_min_squad_size: parsed.data.minSquadSize,
       p_min_pool_a_players: parsed.data.minPoolAPlayers,
       p_min_pool_b_players: parsed.data.minPoolBPlayers,
+      p_exact_pool_a_allocation: Boolean(parsed.data.exactPoolAAllocation),
     });
 
     if (error) {
@@ -660,6 +664,7 @@ export async function handleUpdateSetupSquadComposition(
               ? null
               : Number(data.min_pool_a_players),
           minPoolBPlayers: Number(data?.min_pool_b_players ?? parsed.data.minPoolBPlayers),
+          exactPoolAAllocation: Boolean(data?.exact_pool_a_allocation ?? parsed.data.exactPoolAAllocation),
         },
       },
     };

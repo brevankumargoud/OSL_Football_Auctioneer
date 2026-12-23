@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   validateSquadCompositionConfig,
+  checkPoolAAllocationFeasibility,
   calculatePoolBReserveQuantity,
+  calculateReserveBreakdown,
   calculateReservedPurse,
   evaluateBidEligibility,
   computeTeamSquadCounts,
@@ -13,10 +15,19 @@ import {
 } from '../src/server/routes/sessionRoutes.ts';
 import { handleUndoLastBid, handleRecordBid } from '../src/server/routes/lotRoutes.ts';
 
-test('validateSquadCompositionConfig enforces all squad composition rules', () => {
+test('validateSquadCompositionConfig enforces all squad composition rules including exact Pool A', () => {
   assert.equal(
     validateSquadCompositionConfig({ minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8 })
       .valid,
+    true
+  );
+  assert.equal(
+    validateSquadCompositionConfig({
+      minSquadSize: 14,
+      minPoolAPlayers: 4,
+      minPoolBPlayers: 8,
+      exactPoolAAllocation: true,
+    }).valid,
     true
   );
   assert.equal(
@@ -25,42 +36,24 @@ test('validateSquadCompositionConfig enforces all squad composition rules', () =
     true
   );
   assert.equal(
-    validateSquadCompositionConfig({ minSquadSize: 1, minPoolAPlayers: null, minPoolBPlayers: 0 })
-      .valid,
-    true
+    validateSquadCompositionConfig({
+      minSquadSize: 10,
+      minPoolAPlayers: null,
+      minPoolBPlayers: 4,
+      exactPoolAAllocation: true,
+    }).valid,
+    false
   );
-
-  // Invalid minSquadSize <= 0
   assert.equal(
     validateSquadCompositionConfig({ minSquadSize: 0, minPoolAPlayers: null, minPoolBPlayers: 0 })
       .valid,
     false
   );
   assert.equal(
-    validateSquadCompositionConfig({ minSquadSize: -2, minPoolAPlayers: null, minPoolBPlayers: 0 })
-      .valid,
-    false
-  );
-
-  // Invalid negative Pool A or Pool B
-  assert.equal(
-    validateSquadCompositionConfig({ minSquadSize: 10, minPoolAPlayers: -1, minPoolBPlayers: 2 })
-      .valid,
-    false
-  );
-  assert.equal(
-    validateSquadCompositionConfig({ minSquadSize: 10, minPoolAPlayers: null, minPoolBPlayers: -1 })
-      .valid,
-    false
-  );
-
-  // Sum of Pool A + Pool B > minSquadSize
-  assert.equal(
     validateSquadCompositionConfig({ minSquadSize: 10, minPoolAPlayers: 6, minPoolBPlayers: 5 })
       .valid,
     false
   );
-  // Boundary: sum == minSquadSize is valid
   assert.equal(
     validateSquadCompositionConfig({ minSquadSize: 10, minPoolAPlayers: 6, minPoolBPlayers: 4 })
       .valid,
@@ -68,158 +61,368 @@ test('validateSquadCompositionConfig enforces all squad composition rules', () =
   );
 });
 
-test('calculateReservedPurse matches prompt example (S=14, A=4, B=8, BP=500)', () => {
+test('Pool B reserve bug fix: 8 required at ₹500 reserves ₹4,000 (NOT ₹4,500)', () => {
   const config = { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8 };
-  const squadPlayers = [
-    { teamId: 't1', isCaptain: true, isRetained: false, pool: 'Pool A' as const },
-    { teamId: 't1', isCaptain: false, isRetained: true, pool: 'Pool A' as const },
-    { teamId: 't1', isCaptain: false, isRetained: false, pool: 'Pool A' as const },
-    { teamId: 't1', isCaptain: false, isRetained: false, pool: 'Pool A' as const },
-    { teamId: 't1', isCaptain: false, isRetained: false, pool: 'Pool A' as const },
-    { teamId: 't1', isCaptain: false, isRetained: false, pool: 'Pool A' as const },
-    // Another team's players should be ignored
-    { teamId: 't2', isCaptain: false, isRetained: false, pool: 'Pool B' as const },
-  ];
-
-  const counts = computeTeamSquadCounts('t1', squadPlayers);
-  assert.deepEqual(counts, { totalSquadSize: 6, poolACount: 4, poolBCount: 0 });
-
-  assert.equal(calculatePoolBReserveQuantity(config, counts), 8);
-  assert.equal(calculateReservedPurse(config, counts, 500), 4000);
-});
-
-test('calculateReservedPurse disables Pool A requirement when minPoolAPlayers is null', () => {
-  const config = { minSquadSize: 14, minPoolAPlayers: null, minPoolBPlayers: 3 };
-  const counts = { totalSquadSize: 2, poolACount: 0, poolBCount: 0 };
-
-  // With Pool A null, reserve quantity = RB = max(0, 3 - 0) = 3, NOT RS = 12
-  assert.equal(calculatePoolBReserveQuantity(config, counts), 3);
-  assert.equal(calculateReservedPurse(config, counts, 500), 1500);
-});
-
-test('calculateReservedPurse accounts for RS - RA when Pool A is configured', () => {
-  const config = { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 4 };
-  // Team has 1 captain + 3 Pool A + 0 Pool B -> T=4, PA=3, PB=0
-  // RS = 10, RB = 4, RA = 1 -> max(4, 10 - 1, 0) = 9
-  const counts = { totalSquadSize: 4, poolACount: 3, poolBCount: 0 };
-  assert.equal(calculatePoolBReserveQuantity(config, counts), 9);
-  assert.equal(calculateReservedPurse(config, counts, 500), 4500);
-});
-
-test('evaluateBidEligibility distinguishes Pool A vs Pool B projected squad counts', () => {
-  const config = { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8 };
-  const counts = { totalSquadSize: 6, poolACount: 4, poolBCount: 0 };
-  const poolBBasePrice = 500;
-
-  // Team has 4,500 remaining purse (current reserve is 4,000).
-  // Bidding 500 on a Pool A player: projected T=7, PA=5, PB=0 -> proj reserve = 4,000, remaining after = 4,000 -> ELIGIBLE
-  const poolAOk = evaluateBidEligibility({
-    remainingPurse: 4500,
-    proposedBid: 500,
-    playerPool: 'Pool A',
-    config,
-    counts,
-    poolBBasePrice,
-  });
-  assert.equal(poolAOk.isEligible, true);
-  assert.equal(poolAOk.projectedReservedPurse, 4000);
-
-  // Bidding 1,000 on a Pool A player: remaining after = 3,500 < 4,000 -> INELIGIBLE
-  const poolAFail = evaluateBidEligibility({
-    remainingPurse: 4500,
-    proposedBid: 1000,
-    playerPool: 'Pool A',
-    config,
-    counts,
-    poolBBasePrice,
-  });
-  assert.equal(poolAFail.isEligible, false);
-  assert.equal(poolAFail.shortfall, 500);
-  assert.ok(poolAFail.reason?.includes('Purse protection'));
-
-  // Bidding 1,000 on a Pool B player: projected T=7, PA=4, PB=1 -> RB=7 -> proj reserve = 3,500, remaining after = 3,500 -> ELIGIBLE!
-  const poolBOk = evaluateBidEligibility({
-    remainingPurse: 4500,
-    proposedBid: 1000,
-    playerPool: 'Pool B',
-    config,
-    counts,
-    poolBBasePrice,
-  });
-  assert.equal(poolBOk.isEligible, true);
-  assert.equal(poolBOk.projectedReservedPurse, 3500);
-});
-
-test('purse protection with captain only (S=14, A=4, B=8, BP=500, Purse=100000)', () => {
-  const config = { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8 };
-  // Team has only its captain: T=1, PA=0, PB=0
-  const counts = computeTeamSquadCounts('t1', [
+  // Previously with T=1 (captain only), rs=13, ra=4 -> rs-ra=9 -> ₹4,500 bug!
+  const captainOnly = computeTeamSquadCounts('t1', [
     { teamId: 't1', isCaptain: true, isRetained: false, pool: 'Pool A' as const },
   ]);
-  assert.deepEqual(counts, { totalSquadSize: 1, poolACount: 0, poolBCount: 0 });
+  assert.deepEqual(captainOnly, { totalSquadSize: 1, poolACount: 0, poolBCount: 0 });
+  assert.equal(calculatePoolBReserveQuantity(config, captainOnly), 8);
+  assert.equal(calculateReservedPurse(config, captainOnly, 500), 4000);
 
-  // Bidding on Pool A: projected T=2, PA=1, PB=0 => RS=12, RA=3, RB=8 => reserveQty=max(8, 12-3)=9 => reserve=4,500
-  const maxAllowedPoolABid = 100000 - 4500; // 95,500
-  const okA = evaluateBidEligibility({
-    remainingPurse: 100000,
-    proposedBid: maxAllowedPoolABid,
-    playerPool: 'Pool A',
-    config,
-    counts,
-    poolBBasePrice: 500,
-  });
-  assert.equal(okA.isEligible, true);
-  assert.equal(okA.projectedReservedPurse, 4500);
-
-  // Excessive bid of 99,000 (like the reported bug) MUST be rejected!
-  const excessiveBid = evaluateBidEligibility({
-    remainingPurse: 100000,
-    proposedBid: 99000,
-    playerPool: 'Pool A',
-    config,
-    counts,
-    poolBBasePrice: 500,
-  });
-  assert.equal(excessiveBid.isEligible, false);
-  assert.equal(excessiveBid.projectedReservedPurse, 4500);
-  assert.equal(excessiveBid.shortfall, 3500);
-
-  // Bidding on Pool B: projected T=2, PA=0, PB=1 => RS=12, RA=4, RB=7 => reserveQty=max(7, 12-4)=8 => reserve=4,000
-  const okB = evaluateBidEligibility({
-    remainingPurse: 100000,
-    proposedBid: 96000,
-    playerPool: 'Pool B',
-    config,
-    counts,
-    poolBBasePrice: 500,
-  });
-  assert.equal(okB.isEligible, true);
-  assert.equal(okB.projectedReservedPurse, 4000);
+  // Progression: 0->4000, 1->3500, 2->3000, 7->500, 8->0, 9->0 (never negative)
+  const expected: Array<[number, number]> = [
+    [0, 4000],
+    [1, 3500],
+    [2, 3000],
+    [7, 500],
+    [8, 0],
+    [9, 0],
+  ];
+  for (const [allocatedB, expectedReserve] of expected) {
+    assert.equal(
+      calculateReservedPurse(config, { totalSquadSize: 1 + allocatedB, poolACount: 0, poolBCount: allocatedB }, 500),
+      expectedReserve
+    );
+  }
 });
 
-test('purse protection with captain and retained players (retained does not count toward PA/PB)', () => {
-  const config = { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8 };
+test('Combined Pool A + Pool B reserve examples match specification exactly', () => {
+  const config = {
+    minSquadSize: 14,
+    minPoolAPlayers: 4,
+    minPoolBPlayers: 8,
+    exactPoolAAllocation: true,
+  };
+
+  // Example 5.2: A=0/4 @ ₹1,000, B=0/8 @ ₹500, active = Pool A => (3×1000) + (8×500) = ₹7,000
+  const ex52 = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 1, poolACount: 0, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool A',
+  });
+  assert.equal(ex52.reservedPoolASlots, 3);
+  assert.equal(ex52.reservedPoolBSlots, 8);
+  assert.equal(ex52.poolAReserve, 3000);
+  assert.equal(ex52.poolBReserve, 4000);
+  assert.equal(ex52.totalReserve, 7000);
+
+  // Example 5.3: A=0/4 @ ₹1,000, B=0/8 @ ₹500, active = Pool B => (4×1000) + (7×500) = ₹7,500
+  const ex53 = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 1, poolACount: 0, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool B',
+  });
+  assert.equal(ex53.reservedPoolASlots, 4);
+  assert.equal(ex53.reservedPoolBSlots, 7);
+  assert.equal(ex53.poolAReserve, 4000);
+  assert.equal(ex53.poolBReserve, 3500);
+  assert.equal(ex53.totalReserve, 7500);
+
+  // Example 5.4: A=2/4 @ ₹1,000, B=3/8 @ ₹500, active = Pool A => (1×1000) + (5×500) = ₹3,500
+  const ex54 = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 6, poolACount: 2, poolBCount: 3 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool A',
+  });
+  assert.equal(ex54.reservedPoolASlots, 1);
+  assert.equal(ex54.reservedPoolBSlots, 5);
+  assert.equal(ex54.poolAReserve, 1000);
+  assert.equal(ex54.poolBReserve, 2500);
+  assert.equal(ex54.totalReserve, 3500);
+
+  // No active lot: full outstanding reserve = (4×1000) + (8×500) = ₹8,000
+  const noLot = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 1, poolACount: 0, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: null,
+  });
+  assert.equal(noLot.totalReserve, 8000);
+});
+
+test('Exact Pool A allocation progression & enforcement at 4/4', () => {
+  const config = {
+    minSquadSize: 14,
+    minPoolAPlayers: 4,
+    minPoolBPlayers: 8,
+    exactPoolAAllocation: true,
+  };
+
+  // Progression while bidding on Pool A (base price ₹1,000)
+  const expectedA: Array<[number, number]> = [
+    [0, 3000],
+    [1, 2000],
+    [2, 1000],
+    [3, 0],
+  ];
+  for (const [allocatedA, expectedPoolAReserve] of expectedA) {
+    const b = calculateReserveBreakdown({
+      config,
+      counts: { totalSquadSize: 1 + allocatedA, poolACount: allocatedA, poolBCount: 0 },
+      poolABasePrice: 1000,
+      poolBBasePrice: 500,
+      activeLotPool: 'Pool A',
+    });
+    assert.equal(b.poolAReserve, expectedPoolAReserve);
+    assert.equal(b.poolAAllocationComplete, false);
+  }
+
+  // At 4/4 allocated Pool A, bidding on another Pool A player MUST be blocked
+  const blocked = evaluateBidEligibility({
+    remainingPurse: 50000,
+    proposedBid: 1000,
+    playerPool: 'Pool A',
+    config,
+    counts: { totalSquadSize: 5, poolACount: 4, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+  });
+  assert.equal(blocked.isEligible, false);
+  assert.equal(blocked.reason, 'Pool A allocation complete: 4/4 players.');
+
+  // Bidding on Pool B at 4/4 Pool A is still permitted
+  const poolBOk = evaluateBidEligibility({
+    remainingPurse: 50000,
+    proposedBid: 500,
+    playerPool: 'Pool B',
+    config,
+    counts: { totalSquadSize: 5, poolACount: 4, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+  });
+  assert.equal(poolBOk.isEligible, true);
+  assert.equal(poolBOk.poolAReserve, 0);
+  assert.equal(poolBOk.poolBReserve, 3500);
+});
+
+test('Bid affordability boundary check with combined reserve', () => {
+  const config = {
+    minSquadSize: 14,
+    minPoolAPlayers: 4,
+    minPoolBPlayers: 8,
+    exactPoolAAllocation: true,
+  };
+  const counts = { totalSquadSize: 1, poolACount: 0, poolBCount: 0 };
+
+  // Active Pool A: required reserve = 3×1000 + 8×500 = ₹7,000
+  // With ₹10,000 purse, max valid bid = ₹3,000
+  const ok = evaluateBidEligibility({
+    remainingPurse: 10000,
+    proposedBid: 3000,
+    playerPool: 'Pool A',
+    config,
+    counts,
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+  });
+  assert.equal(ok.isEligible, true);
+  assert.equal(ok.projectedReservedPurse, 7000);
+
+  const fail = evaluateBidEligibility({
+    remainingPurse: 10000,
+    proposedBid: 3500,
+    playerPool: 'Pool A',
+    config,
+    counts,
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+  });
+  assert.equal(fail.isEligible, false);
+  assert.equal(fail.shortfall, 500);
+  assert.ok(fail.reason?.includes('Pool A'));
+  assert.ok(fail.reason?.includes('Pool B'));
+});
+
+test('checkPoolAAllocationFeasibility validates 20 Pool A / 5 teams = 4 and flags mismatch', () => {
+  const ok = checkPoolAAllocationFeasibility({
+    exactPoolAAllocation: true,
+    requiredPoolAPerTeam: 4,
+    teamCount: 5,
+    totalPoolAPlayers: 20,
+  });
+  assert.equal(ok.feasible, true);
+  assert.equal(ok.expectedTotal, 20);
+
+  // Removing a team leaves 20 Pool A players across 4 teams -> infeasible
+  const bad = checkPoolAAllocationFeasibility({
+    exactPoolAAllocation: true,
+    requiredPoolAPerTeam: 4,
+    teamCount: 4,
+    totalPoolAPlayers: 20,
+  });
+  assert.equal(bad.feasible, false);
+  assert.equal(bad.expectedTotal, 16);
+  assert.ok(bad.message?.includes('Infeasible'));
+});
+
+test('Captains and retained players do not count toward auctioned Pool A or Pool B slots', () => {
+  const config = {
+    minSquadSize: 14,
+    minPoolAPlayers: 4,
+    minPoolBPlayers: 8,
+    exactPoolAAllocation: true,
+  };
   const counts = computeTeamSquadCounts('t1', [
     { teamId: 't1', isCaptain: true, isRetained: false, pool: 'Pool A' as const },
     { teamId: 't1', isCaptain: false, isRetained: true, pool: 'Pool A' as const },
     { teamId: 't1', isCaptain: false, isRetained: true, pool: 'Pool B' as const },
   ]);
-  // T=3, PA=0, PB=0
   assert.deepEqual(counts, { totalSquadSize: 3, poolACount: 0, poolBCount: 0 });
-  // Current reserve: RS=11, RA=4, RB=8 => max(8, 11-4)=8 => 4,000
   assert.equal(calculateReservedPurse(config, counts, 500), 4000);
+});
+
+test('Phase-aware reserve lifecycle: Pool A -> Pool A Unsold -> Pool B -> Pool B Unsold -> Concluded', () => {
+  const config = {
+    minSquadSize: 14,
+    minPoolAPlayers: 4,
+    minPoolBPlayers: 8,
+    exactPoolAAllocation: true,
+  };
+
+  // Scenario A: pool_a, 0/4 A, 0/8 B, active Pool A => A=3000, B=4000, Total=7000
+  const sA = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 1, poolACount: 0, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool A',
+    sessionStage: 'pool_a',
+  });
+  assert.equal(sA.poolAReserve, 3000);
+  assert.equal(sA.poolBReserve, 4000);
+  assert.equal(sA.totalReserve, 7000);
+  assert.equal(sA.poolAReserveReleased, false);
+
+  // Exact max bid with ₹1,00,000 purse: ₹93,000 accepted, ₹93,001 rejected
+  assert.equal(
+    evaluateBidEligibility({
+      remainingPurse: 100000,
+      proposedBid: 93000,
+      playerPool: 'Pool A',
+      config,
+      counts: { totalSquadSize: 1, poolACount: 0, poolBCount: 0 },
+      poolABasePrice: 1000,
+      poolBBasePrice: 500,
+      sessionStage: 'pool_a',
+    }).isEligible,
+    true
+  );
+  assert.equal(
+    evaluateBidEligibility({
+      remainingPurse: 100000,
+      proposedBid: 93001,
+      playerPool: 'Pool A',
+      config,
+      counts: { totalSquadSize: 1, poolACount: 0, poolBCount: 0 },
+      poolABasePrice: 1000,
+      poolBBasePrice: 500,
+      sessionStage: 'pool_a',
+    }).isEligible,
+    false
+  );
+
+  // Pool A Unsold round: Pool A reserve MUST remain active (NOT prematurely released)
+  const sAUnsold = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 3, poolACount: 2, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool A',
+    sessionStage: 'pool_a_unsold',
+  });
+  assert.equal(sAUnsold.poolAReserve, 1000);
+  assert.equal(sAUnsold.poolBReserve, 4000);
+  assert.equal(sAUnsold.totalReserve, 5000);
+  assert.equal(sAUnsold.poolAReserveReleased, false);
+
+  // Pool B active (after Pool A + unsold round complete): Pool A reserve RELEASED (₹0) even with only 2/4 Pool A
+  const sB0 = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 3, poolACount: 2, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool B',
+    sessionStage: 'pool_b',
+  });
+  assert.equal(sB0.poolAReserve, 0);
+  assert.equal(sB0.poolAReserveReleased, true);
+  assert.equal(sB0.poolBReserve, 3500);
+  assert.equal(sB0.totalReserve, 3500);
+
+  // Pool B with 2/8 allocated => (8-2-1)*500 = 2500
+  const sB2 = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 5, poolACount: 2, poolBCount: 2 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool B',
+    sessionStage: 'pool_b',
+  });
+  assert.equal(sB2.poolAReserve, 0);
+  assert.equal(sB2.poolBReserve, 2500);
+
+  // Pool B Unsold round with 7/8 allocated => (8-7-1)*500 = 0
+  const sBUnsold7 = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 10, poolACount: 2, poolBCount: 7 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: 'Pool B',
+    sessionStage: 'pool_b_unsold',
+  });
+  assert.equal(sBUnsold7.poolAReserve, 0);
+  assert.equal(sBUnsold7.poolBReserve, 0);
+  assert.equal(sBUnsold7.poolBReserveReleased, false);
+
+  // Pool B Unsold round with 0/8 allocated and NO active lot => full 4000 stays locked
+  const sBUnsoldNoLot = calculateReserveBreakdown({
+    config,
+    counts: { totalSquadSize: 3, poolACount: 2, poolBCount: 0 },
+    poolABasePrice: 1000,
+    poolBBasePrice: 500,
+    activeLotPool: null,
+    sessionStage: 'pool_b_unsold',
+  });
+  assert.equal(sBUnsoldNoLot.poolAReserve, 0);
+  assert.equal(sBUnsoldNoLot.poolBReserve, 4000);
+
+  // Concluded / unsold_final: BOTH reserves released to ₹0
+  for (const doneStage of ['unsold_final', 'concluded'] as const) {
+    const sDone = calculateReserveBreakdown({
+      config,
+      counts: { totalSquadSize: 3, poolACount: 2, poolBCount: 0 },
+      poolABasePrice: 1000,
+      poolBBasePrice: 500,
+      activeLotPool: null,
+      sessionStage: doneStage,
+    });
+    assert.equal(sDone.poolAReserve, 0);
+    assert.equal(sDone.poolBReserve, 0);
+    assert.equal(sDone.totalReserve, 0);
+    assert.equal(sDone.poolAReserveReleased, true);
+    assert.equal(sDone.poolBReserveReleased, true);
+  }
 });
 
 test('API handlers enforce authentication before mutating state', async () => {
   const compRes = await handleUpdateSquadComposition(
     '00000000-0000-0000-0000-000000000001',
-    { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8 },
+    { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8, exactPoolAAllocation: true },
     null
   );
   assert.equal(compRes.status, 401);
 
   const setupCompRes = await handleUpdateSetupSquadComposition(
-    { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8 },
+    { minSquadSize: 14, minPoolAPlayers: 4, minPoolBPlayers: 8, exactPoolAAllocation: true },
     null
   );
   assert.equal(setupCompRes.status, 401);

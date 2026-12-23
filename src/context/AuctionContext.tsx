@@ -218,6 +218,7 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
     minSquadSize: 1,
     minPoolAPlayers: null,
     minPoolBPlayers: 0,
+    exactPoolAAllocation: false,
   });
   const [poolAUnsoldQueue, setPoolAUnsoldQueue] = useState<string[]>([]);
   const [poolBUnsoldQueue, setPoolBUnsoldQueue] = useState<string[]>([]);
@@ -299,6 +300,7 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
               minSquadSize: 1,
               minPoolAPlayers: null,
               minPoolBPlayers: 0,
+              exactPoolAAllocation: false,
             })),
           ]);
 
@@ -313,6 +315,7 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
               ? null
               : Number(setupSettings.minPoolAPlayers),
           minPoolBPlayers: Number(setupSettings.minPoolBPlayers ?? 0),
+          exactPoolAAllocation: Boolean(setupSettings.exactPoolAAllocation),
         });
         setPoolAUnsoldQueue(lotHistoryRes.poolAUnsoldQueue);
         setPoolBUnsoldQueue(lotHistoryRes.poolBUnsoldQueue);
@@ -548,6 +551,7 @@ export const AuctionProvider: React.FC<{ children: React.ReactNode }> = ({
         ? null
         : Number(activeSession.min_pool_a_players),
     minPoolBPlayers: Number(activeSession?.min_pool_b_players ?? 0),
+    exactPoolAAllocation: Boolean(activeSession?.exact_pool_a_allocation),
   };
 
   const updateSquadComposition = useCallback(

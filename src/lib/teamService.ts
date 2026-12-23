@@ -3,9 +3,19 @@ import { resolvePlayerPhotoUrl } from './storageService';
 import { PlayerRole, Team, Player, BidHistoryEntry } from '../types';
 import {
   DbAuctionSession,
+  DbTeam,
   DbTeamPurseBalance,
   DbSquadMemberWithDetails,
 } from '../types/database';
+
+export interface CreateTeamParams {
+  name: string;
+  captainName: string;
+  captainRole: PlayerRole;
+  shortCode?: string;
+  logoPath?: string | null;
+  accessToken?: string;
+}
 
 export interface UpdateTeamParams {
   teamId: string;
@@ -45,6 +55,9 @@ export function mapBalanceToTeam(balance: DbTeamPurseBalance): Team {
     captainRole: balance.captain_role,
     captainPhotoPath: balance.captain_photo_path || null,
     captainPhotoUrl: resolvePlayerPhotoUrl(balance.captain_photo_path, null),
+    logoPath: balance.logo_path || null,
+    logoUrl: resolvePlayerPhotoUrl(balance.logo_path, null) || undefined,
+    isActive: balance.is_active !== false,
     initialPurse: Number(balance.initial_purse),
     spentPurse: Number(balance.spent_purse),
     remainingPurse: Number(balance.remaining_purse),
@@ -224,6 +237,159 @@ export const teamService = {
     } catch (err: any) {
       console.error('[teamService.updateTeamInDatabase] Error:', err);
       return { success: false, error: err.message || 'Network error reaching backend API.' };
+    }
+  },
+
+  async getTeams(includeInactive: boolean = false): Promise<DbTeam[]> {
+    const headers = await getAuthHeaders();
+    const res = await fetch(
+      `${API_BASE_URL}/api/teams${includeInactive ? '?includeInactive=true' : ''}`,
+      { headers }
+    );
+    if (!res.ok) {
+      const errorBody = await res.json().catch(() => ({}));
+      throw new Error(errorBody.error || `Failed to fetch teams (HTTP ${res.status})`);
+    }
+    const data = await res.json();
+    return (data.teams || []) as DbTeam[];
+  },
+
+  async createTeam(
+    params: CreateTeamParams
+  ): Promise<{ success: boolean; team?: any; error?: string }> {
+    try {
+      const headers = await getAuthHeaders(params.accessToken);
+      const res = await fetch(`${API_BASE_URL}/api/teams`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: params.name,
+          captainName: params.captainName,
+          captainRole: params.captainRole,
+          shortCode: params.shortCode || undefined,
+          logoPath: params.logoPath || null,
+        }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          success: false,
+          error: body.error || `Failed to add team (HTTP ${res.status})`,
+        };
+      }
+      return { success: true, team: body.team };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Network error adding team.' };
+    }
+  },
+
+  async removeTeam(
+    teamId: string,
+    sessionId?: string | null
+  ): Promise<{ success: boolean; result?: any; error?: string }> {
+    try {
+      const headers = await getAuthHeaders();
+      const url = sessionId
+        ? `${API_BASE_URL}/api/teams/${encodeURIComponent(teamId)}?sessionId=${encodeURIComponent(sessionId)}`
+        : `${API_BASE_URL}/api/teams/${encodeURIComponent(teamId)}`;
+      const res = await fetch(url, { method: 'DELETE', headers });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          success: false,
+          error: body.error || `Failed to remove team (HTTP ${res.status})`,
+        };
+      }
+      return { success: true, result: body.result };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Network error removing team.' };
+    }
+  },
+
+  async restoreTeam(
+    teamId: string,
+    sessionId?: string | null
+  ): Promise<{ success: boolean; result?: any; error?: string }> {
+    try {
+      const headers = await getAuthHeaders();
+      const url = sessionId
+        ? `${API_BASE_URL}/api/teams/${encodeURIComponent(teamId)}/restore?sessionId=${encodeURIComponent(sessionId)}`
+        : `${API_BASE_URL}/api/teams/${encodeURIComponent(teamId)}/restore`;
+      const res = await fetch(url, { method: 'POST', headers });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return {
+          success: false,
+          error: body.error || `Failed to restore team (HTTP ${res.status})`,
+        };
+      }
+      return { success: true, result: body.result };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'Network error restoring team.' };
+    }
+  },
+
+  async uploadTeamLogo(
+    teamId: string,
+    file: File
+  ): Promise<{ logoPath: string; logoUrl: string | null }> {
+    const headers = await getAuthHeaders();
+    if (!headers['Authorization']) {
+      throw new Error('Administrator authentication required.');
+    }
+
+    const base64Data = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const result = typeof reader.result === 'string' ? reader.result : '';
+        resolve(result);
+      };
+      reader.onerror = () => reject(new Error('Failed to read selected logo file.'));
+      reader.readAsDataURL(file);
+    });
+
+    const res = await fetch(
+      `${API_BASE_URL}/api/teams/${encodeURIComponent(teamId)}/logo`,
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          fileName: file.name,
+          contentType: file.type,
+          base64Data,
+        }),
+      }
+    );
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to upload team logo: HTTP ${res.status}`);
+    }
+
+    const data = await res.json();
+    return {
+      logoPath: data.logoPath,
+      logoUrl: data.logoUrl || null,
+    };
+  },
+
+  async removeTeamLogo(teamId: string): Promise<void> {
+    const headers = await getAuthHeaders();
+    if (!headers['Authorization']) {
+      throw new Error('Administrator authentication required.');
+    }
+
+    const res = await fetch(
+      `${API_BASE_URL}/api/teams/${encodeURIComponent(teamId)}/logo`,
+      {
+        method: 'DELETE',
+        headers,
+      }
+    );
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.error || `Failed to remove team logo: HTTP ${res.status}`);
     }
   },
 

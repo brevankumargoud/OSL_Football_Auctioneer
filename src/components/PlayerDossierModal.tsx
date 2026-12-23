@@ -119,7 +119,7 @@ export const PlayerDossierModal: React.FC<PlayerDossierModalProps> = ({
                       ? 'Franchise Captain'
                       : player.isRetained
                       ? 'Retained Player (Direct Assignment)'
-                      : `Auctioned Athlete • ${player.pool}`}
+                      : `Auctioned Player • ${player.pool}`}
                   </span>
                   {isUnsold && (
                     <span className="px-2 py-0.5 rounded text-[10px] font-mono font-bold bg-amber-accent/15 text-amber-accent border border-amber-accent/30 uppercase">

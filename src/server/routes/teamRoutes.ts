@@ -9,6 +9,16 @@ import type {
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const createTeamSchema = z.object({
+  name: z.string().trim().min(1, 'Team name cannot be empty.'),
+  captainName: z.string().trim().min(1, 'Captain name cannot be empty.'),
+  captainRole: z.enum(['Forward', 'Midfielder', 'Defender', 'Goalkeeper'] as const, {
+    message: 'Captain role must be Forward, Midfielder, Defender, or Goalkeeper.',
+  }),
+  shortCode: z.string().trim().max(6, 'Short code must be at most 6 characters.').optional().nullable(),
+  logoPath: z.string().trim().optional().nullable(),
+});
+
 const updateTeamSchema = z.object({
   name: z.string().trim().min(1, 'Team name cannot be empty.'),
   captainName: z.string().trim().min(1, 'Captain name cannot be empty.'),
@@ -138,7 +148,8 @@ export async function handleGetSquadMembers(
         team:teams (
           id,
           name,
-          short_code
+          short_code,
+          logo_path
         )
       `)
       .eq('session_id', sessionId)
@@ -172,15 +183,21 @@ export async function handleGetSquadMembers(
 }
 
 /**
- * GET /api/teams
- * Retrieves all registered franchise teams.
+ * GET /api/teams?includeInactive=true|false
+ * Retrieves registered franchise teams (active by default, or all when includeInactive=true).
  */
-export async function handleGetTeams(): Promise<{ status: number; body: any }> {
+export async function handleGetTeams(includeInactive: boolean = false): Promise<{ status: number; body: any }> {
   try {
-    const { data: teams, error } = await serverSupabase
+    let query = serverSupabase
       .from('teams')
       .select('*')
       .order('name', { ascending: true });
+
+    if (!includeInactive) {
+      query = query.eq('is_active', true);
+    }
+
+    const { data: teams, error } = await query;
 
     if (error) {
       return {
@@ -197,6 +214,205 @@ export async function handleGetTeams(): Promise<{ status: number; body: any }> {
     return {
       status: 500,
       body: { error: err.message || 'Internal server error querying teams.' },
+    };
+  }
+}
+
+/**
+ * POST /api/teams
+ * Administrator-protected endpoint to create a new participating team.
+ */
+export async function handleCreateTeam(
+  rawBody: any,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required to add teams.' },
+    };
+  }
+
+  const parsed = createTeamSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || 'Validation Error';
+    return {
+      status: 400,
+      body: { error: firstIssue, details: parsed.error.format() },
+    };
+  }
+
+  const { name, captainName, captainRole, shortCode, logoPath } = parsed.data;
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_create_team', {
+      p_name: name,
+      p_captain_name: captainName,
+      p_captain_role: captainRole,
+      p_short_code: shortCode || null,
+      p_logo_path: logoPath || null,
+    });
+
+    if (error) {
+      const msg = error.message || 'Failed to create team.';
+      const status = msg.includes('Access Denied')
+        ? 403
+        : msg.includes('Duplicate') || msg.includes('Conflict')
+        ? 409
+        : msg.includes('Validation Error')
+        ? 400
+        : 500;
+      return { status, body: { error: msg } };
+    }
+
+    return {
+      status: 201,
+      body: {
+        status: 'success',
+        team: data,
+      },
+    };
+  } catch (err: any) {
+    console.error('[TeamRoutes] Unexpected error in handleCreateTeam:', err);
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error creating team.' },
+    };
+  }
+}
+
+/**
+ * DELETE /api/teams/:id?sessionId=<UUID?>
+ * Administrator-protected endpoint to safely remove or deactivate a team.
+ */
+export async function handleRemoveTeam(
+  teamId: string,
+  sessionId?: string | null,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required to remove teams.' },
+    };
+  }
+  if (!uuidRegex.test(teamId)) {
+    return { status: 400, body: { error: 'Invalid teamId (valid UUID required).' } };
+  }
+  if (sessionId && !uuidRegex.test(sessionId)) {
+    return { status: 400, body: { error: 'Invalid sessionId (valid UUID required).' } };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_remove_team', {
+      p_team_id: teamId,
+      p_session_id: sessionId || null,
+    });
+
+    if (error) {
+      const msg = error.message || 'Failed to remove team.';
+      const status = msg.includes('Access Denied')
+        ? 403
+        : msg.includes('not found')
+        ? 404
+        : msg.includes('Removal blocked')
+        ? 409
+        : msg.includes('Validation Error')
+        ? 400
+        : 500;
+      return { status, body: { error: msg } };
+    }
+
+    const deletableLogoPath = data?.deleted_logo_path;
+    if (deletableLogoPath && typeof deletableLogoPath === 'string') {
+      await client.storage.from('player-photos').remove([deletableLogoPath]).catch(() => {});
+    }
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        result: data,
+      },
+    };
+  } catch (err: any) {
+    console.error('[TeamRoutes] Unexpected error in handleRemoveTeam:', err);
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error removing team.' },
+    };
+  }
+}
+
+/**
+ * POST /api/teams/:id/restore
+ * Administrator-protected endpoint to restore a previously deactivated team for upcoming sessions.
+ */
+export async function handleRestoreTeam(
+  teamId: string,
+  sessionId?: string | null,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required to restore teams.' },
+    };
+  }
+  if (!uuidRegex.test(teamId)) {
+    return { status: 400, body: { error: 'Invalid teamId (valid UUID required).' } };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data, error } = await client.rpc('osl_restore_team', {
+      p_team_id: teamId,
+      p_session_id: sessionId && uuidRegex.test(sessionId) ? sessionId : null,
+    });
+
+    if (error) {
+      const msg = error.message || 'Failed to restore team.';
+      const status = msg.includes('Access Denied')
+        ? 403
+        : msg.includes('not found')
+        ? 404
+        : msg.includes('Conflict')
+        ? 409
+        : 400;
+      return { status, body: { error: msg } };
+    }
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        result: data,
+      },
+    };
+  } catch (err: any) {
+    console.error('[TeamRoutes] Unexpected error in handleRestoreTeam:', err);
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error restoring team.' },
     };
   }
 }
@@ -600,6 +816,166 @@ export async function handleUploadCaptainPhoto(
     return {
       status: 500,
       body: { error: err.message || 'Internal server error uploading captain photograph.' },
+    };
+  }
+}
+
+export const validateTeamLogoBuffer = validateCaptainPhotoBuffer;
+
+/**
+ * POST /api/teams/:id/logo
+ * Administrator-only server-validated dedicated team logo upload.
+ * Stored under `logos/<teamId>/...` in the `player-photos` bucket, completely separate from captain photos.
+ */
+export async function handleUploadTeamLogo(
+  teamId: string,
+  rawBody: any,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required to manage team logos.' },
+    };
+  }
+  if (!uuidRegex.test(teamId)) {
+    return { status: 400, body: { error: 'Invalid teamId (valid UUID required).' } };
+  }
+
+  const contentType = typeof rawBody?.contentType === 'string' ? rawBody.contentType.trim() : '';
+  const base64Data = typeof rawBody?.base64Data === 'string' ? rawBody.base64Data.trim() : '';
+
+  if (!base64Data) {
+    return { status: 400, body: { error: 'Image payload is required.' } };
+  }
+
+  const cleanedBase64 = base64Data.replace(/^data:[^;]+;base64,/, '');
+  const buffer = Buffer.from(cleanedBase64, 'base64');
+  const validation = validateTeamLogoBuffer(buffer, contentType);
+  if (!validation.valid || !validation.ext) {
+    return { status: 400, body: { error: validation.error || 'Invalid team logo file.' } };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const objectPath = `logos/${teamId}/${Date.now()}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}.${validation.ext}`;
+
+    const { error: uploadErr } = await client.storage
+      .from('player-photos')
+      .upload(objectPath, buffer, {
+        cacheControl: '3600',
+        upsert: false,
+        contentType,
+      });
+
+    if (uploadErr) {
+      return {
+        status: 400,
+        body: { error: uploadErr.message || 'Failed to upload team logo to storage.' },
+      };
+    }
+
+    const { data: rpcData, error: rpcErr } = await client.rpc('osl_update_team_logo', {
+      p_team_id: teamId,
+      p_logo_path: objectPath,
+    });
+
+    if (rpcErr) {
+      await client.storage.from('player-photos').remove([objectPath]).catch(() => {});
+      return {
+        status: 400,
+        body: { error: rpcErr.message || 'Failed to save team logo reference.' },
+      };
+    }
+
+    const oldPath = rpcData?.old_logo_path;
+    const canDeleteOld = Boolean(rpcData?.can_delete_old);
+    if (canDeleteOld && oldPath && typeof oldPath === 'string' && oldPath !== objectPath) {
+      await client.storage.from('player-photos').remove([oldPath]).catch(() => {});
+    }
+
+    const { data: publicUrlData } = client.storage.from('player-photos').getPublicUrl(objectPath);
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        logoPath: objectPath,
+        logoUrl: publicUrlData?.publicUrl || null,
+      },
+    };
+  } catch (err: any) {
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error uploading team logo.' },
+    };
+  }
+}
+
+/**
+ * DELETE /api/teams/:id/logo
+ * Administrator-only endpoint to remove a team's dedicated logo reference and safely delete unreferenced file.
+ */
+export async function handleRemoveTeamLogo(
+  teamId: string,
+  authHeader?: string | null
+): Promise<{ status: number; body: any }> {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: 'Unauthorized: Authentication required.' } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: 'Forbidden: Administrator privileges required to manage team logos.' },
+    };
+  }
+  if (!uuidRegex.test(teamId)) {
+    return { status: 400, body: { error: 'Invalid teamId (valid UUID required).' } };
+  }
+
+  const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
+  const client = getAuthenticatedServerSupabase(token);
+
+  try {
+    const { data: rpcData, error: rpcErr } = await client.rpc('osl_update_team_logo', {
+      p_team_id: teamId,
+      p_logo_path: null,
+    });
+
+    if (rpcErr) {
+      return {
+        status: 400,
+        body: { error: rpcErr.message || 'Failed to remove team logo reference.' },
+      };
+    }
+
+    const oldPath = rpcData?.old_logo_path;
+    const canDeleteOld = Boolean(rpcData?.can_delete_old);
+    if (canDeleteOld && oldPath && typeof oldPath === 'string') {
+      await client.storage.from('player-photos').remove([oldPath]).catch(() => {});
+    }
+
+    return {
+      status: 200,
+      body: {
+        status: 'success',
+        teamId,
+        logoPath: null,
+      },
+    };
+  } catch (err: any) {
+    return {
+      status: 500,
+      body: { error: err.message || 'Internal server error removing team logo.' },
     };
   }
 }
