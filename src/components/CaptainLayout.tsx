@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { useAuction } from '../context/AuctionContext';
 import { PageTransition } from './PageTransition';
 import { Footer } from './Footer';
+import { TeamLogo } from './TeamLogo';
 
 /**
  * CaptainLayout
@@ -68,13 +69,23 @@ export const CaptainLayout: React.FC = () => {
                     {initials}
                   </div>
                 )}
-                <div className="hidden sm:flex flex-col leading-tight">
-                  <span className="font-headline text-xs font-bold uppercase tracking-wider text-text-warm">
-                    {captainName}
-                  </span>
-                  <span className="font-mono text-[10px] text-accent uppercase">
-                    {teamName}
-                  </span>
+                <div className="hidden sm:flex items-center gap-2 leading-tight">
+                  <div className="flex flex-col">
+                    <span className="font-headline text-xs font-bold uppercase tracking-wider text-text-warm">
+                      {captainName}
+                    </span>
+                    <span className="font-mono text-[10px] text-accent uppercase">
+                      {teamName}
+                    </span>
+                  </div>
+                  <TeamLogo
+                    logoUrl={myTeam?.logoUrl}
+                    teamName={teamName}
+                    shortCode={myTeam?.shortCode}
+                    sizeClass="w-7 h-7"
+                    roundedClass="rounded-md"
+                    textClass="text-[9px]"
+                  />
                 </div>
               </div>
             )}

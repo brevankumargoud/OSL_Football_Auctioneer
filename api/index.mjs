@@ -149,13 +149,30 @@ async function verifyUserAuth(authHeader) {
     if (!isAdmin && user.app_metadata?.role && ["auction_admin", "super_admin"].includes(user.app_metadata.role)) {
       isAdmin = true;
     }
+    let isCaptain = false;
+    let captainTeamId = null;
+    if (!isAdmin) {
+      const { data: capProfile, error: capErr } = await client.rpc("get_my_captain_profile");
+      if (!capErr && capProfile && capProfile.is_captain === true && capProfile.team_id) {
+        isCaptain = true;
+        captainTeamId = String(capProfile.team_id);
+      } else {
+        const { data: capRows, error: capTableErr } = await client.from("app_captain_users").select("team_id").eq("user_id", user.id).limit(1);
+        if (!capTableErr && Array.isArray(capRows) && capRows.length > 0) {
+          isCaptain = true;
+          captainTeamId = String(capRows[0].team_id);
+        }
+      }
+    }
     return {
       authenticated: true,
       user: {
         id: user.id,
         email: user.email,
-        role: user.app_metadata?.role,
-        isAdmin
+        role: isAdmin ? user.app_metadata?.role || "auction_admin" : isCaptain ? "captain" : user.app_metadata?.role,
+        isAdmin,
+        isCaptain,
+        captainTeamId
       }
     };
   } catch (err) {
@@ -168,8 +185,125 @@ async function verifyUserAuth(authHeader) {
   }
 }
 
+// src/utils/purseProtection.ts
+function validateSquadCompositionConfig(config2) {
+  if (!Number.isInteger(config2.minSquadSize) || config2.minSquadSize <= 0) {
+    return {
+      valid: false,
+      error: "Minimum Squad Size must be a positive integer greater than zero."
+    };
+  }
+  if (config2.minPoolAPlayers !== null && (!Number.isInteger(config2.minPoolAPlayers) || config2.minPoolAPlayers < 0)) {
+    return {
+      valid: false,
+      error: "Minimum Players from Pool A must be a non-negative integer or left empty."
+    };
+  }
+  if (!Number.isInteger(config2.minPoolBPlayers) || config2.minPoolBPlayers < 0) {
+    return {
+      valid: false,
+      error: "Minimum Players from Pool B must be a non-negative integer."
+    };
+  }
+  if (config2.exactPoolAAllocation && config2.minPoolAPlayers === null) {
+    return {
+      valid: false,
+      error: "Exact Pool A Allocation requires a configured Pool A player count."
+    };
+  }
+  if (config2.minPoolAPlayers !== null && config2.minPoolAPlayers + config2.minPoolBPlayers > config2.minSquadSize) {
+    return {
+      valid: false,
+      error: `Sum of Pool A minimum (${config2.minPoolAPlayers}) and Pool B minimum (${config2.minPoolBPlayers}) cannot exceed Minimum Squad Size (${config2.minSquadSize}).`
+    };
+  }
+  return { valid: true, error: null };
+}
+function calculateReserveBreakdown(params) {
+  const {
+    config: config2,
+    counts,
+    poolABasePrice = 0,
+    poolBBasePrice = 0,
+    activeLotPool = null,
+    sessionStage = null
+  } = params;
+  const remainingPoolASlots = config2.minPoolAPlayers !== null ? Math.max(0, config2.minPoolAPlayers - counts.poolACount) : 0;
+  const remainingPoolBSlots = Math.max(0, config2.minPoolBPlayers - counts.poolBCount);
+  let reservedPoolASlots = 0;
+  let reservedPoolBSlots = 0;
+  let poolAReserveReleased = false;
+  let poolBReserveReleased = false;
+  if (sessionStage === "unsold_final" || sessionStage === "concluded") {
+    reservedPoolASlots = 0;
+    reservedPoolBSlots = 0;
+    poolAReserveReleased = true;
+    poolBReserveReleased = true;
+  } else if (sessionStage === "pool_b" || sessionStage === "pool_b_unsold") {
+    reservedPoolASlots = 0;
+    poolAReserveReleased = true;
+    reservedPoolBSlots = activeLotPool === "Pool B" ? Math.max(0, remainingPoolBSlots - 1) : remainingPoolBSlots;
+  } else {
+    reservedPoolASlots = activeLotPool === "Pool A" ? Math.max(0, remainingPoolASlots - 1) : remainingPoolASlots;
+    reservedPoolBSlots = activeLotPool === "Pool B" ? Math.max(0, remainingPoolBSlots - 1) : remainingPoolBSlots;
+  }
+  const safePoolABase = Number.isFinite(poolABasePrice) && poolABasePrice > 0 ? poolABasePrice : 0;
+  const safePoolBBase = Number.isFinite(poolBBasePrice) && poolBBasePrice > 0 ? poolBBasePrice : 0;
+  const poolAReserve = reservedPoolASlots * safePoolABase;
+  const poolBReserve = reservedPoolBSlots * safePoolBBase;
+  const totalReserve = poolAReserve + poolBReserve;
+  const poolAAllocationComplete = Boolean(
+    config2.exactPoolAAllocation && config2.minPoolAPlayers !== null && counts.poolACount >= config2.minPoolAPlayers
+  );
+  return {
+    remainingPoolASlots,
+    remainingPoolBSlots,
+    reservedPoolASlots,
+    reservedPoolBSlots,
+    poolAReserve,
+    poolBReserve,
+    totalReserve,
+    poolAReserveReleased,
+    poolBReserveReleased,
+    poolAAllocationComplete
+  };
+}
+function calculateReservedPurse(config2, counts, poolBBasePrice, poolABasePrice = 0, activeLotPool = null, sessionStage = null) {
+  return calculateReserveBreakdown({
+    config: config2,
+    counts,
+    poolABasePrice,
+    poolBBasePrice,
+    activeLotPool,
+    sessionStage
+  }).totalReserve;
+}
+function computeTeamSquadCounts(teamId, squadPlayers) {
+  let totalSquadSize = 0;
+  let poolACount = 0;
+  let poolBCount = 0;
+  for (const player of squadPlayers) {
+    if (player.teamId !== teamId) continue;
+    totalSquadSize += 1;
+    if (!player.isCaptain && !player.isRetained) {
+      if (player.pool === "Pool A") {
+        poolACount += 1;
+      } else if (player.pool === "Pool B") {
+        poolBCount += 1;
+      }
+    }
+  }
+  return { totalSquadSize, poolACount, poolBCount };
+}
+
 // src/server/routes/sessionRoutes.ts
 var uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var squadCompositionSchema = z.object({
+  minSquadSize: z.number({ message: "Minimum Squad Size must be a valid integer." }).int("Minimum Squad Size must be a whole number.").positive("Minimum Squad Size must be greater than zero."),
+  minPoolAPlayers: z.number({ message: "Minimum Players from Pool A must be a valid integer." }).int("Minimum Players from Pool A must be a whole number.").nonnegative("Minimum Players from Pool A must be zero or greater.").nullable(),
+  minPoolBPlayers: z.number({ message: "Minimum Players from Pool B must be a valid integer." }).int("Minimum Players from Pool B must be a whole number.").nonnegative("Minimum Players from Pool B must be zero or greater."),
+  exactPoolAAllocation: z.boolean().optional().default(false)
+});
 var transitionStageSchema = z.object({
   nextStage: z.enum([
     "pool_a",
@@ -331,7 +465,7 @@ async function handleTransitionStage(sessionId, rawBody, authHeader) {
 }
 async function handleGetSetupSettings() {
   try {
-    const { data, error } = await serverSupabase.from("auction_setup_settings").select("initial_purse_per_team, updated_at").eq("id", "default").single();
+    const { data, error } = await serverSupabase.from("auction_setup_settings").select("initial_purse_per_team, min_squad_size, min_pool_a_players, min_pool_b_players, exact_pool_a_allocation, updated_at").eq("id", "default").single();
     if (error) {
       return {
         status: 500,
@@ -342,6 +476,10 @@ async function handleGetSetupSettings() {
       status: 200,
       body: {
         initialPursePerTeam: Number(data?.initial_purse_per_team ?? 1e5),
+        minSquadSize: Number(data?.min_squad_size ?? 1),
+        minPoolAPlayers: data?.min_pool_a_players === null || data?.min_pool_a_players === void 0 ? null : Number(data.min_pool_a_players),
+        minPoolBPlayers: Number(data?.min_pool_b_players ?? 0),
+        exactPoolAAllocation: Boolean(data?.exact_pool_a_allocation),
         updatedAt: data?.updated_at || null
       }
     };
@@ -505,7 +643,7 @@ async function handleResetEntireAuctionData(authHeader) {
       body: {
         status: "success",
         freshSessionId,
-        teamsResetCount: Number(data?.teams_reset_count ?? 5),
+        teamsResetCount: Number(data?.teams_reset_count ?? 0),
         deletedPhotoCount: pathsToDelete.length,
         storageCleanupComplete: true
       }
@@ -515,10 +653,129 @@ async function handleResetEntireAuctionData(authHeader) {
     return { status: 500, body: { error: err.message || "Internal server error resetting auction data." } };
   }
 }
+async function handleUpdateSquadComposition(sessionId, rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  if (!uuidRegex.test(sessionId)) {
+    return { status: 400, body: { error: "Invalid sessionId (valid UUID required)." } };
+  }
+  const parsed = squadCompositionSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || "Validation Error";
+    return {
+      status: 400,
+      body: { error: firstIssue, details: parsed.error.format() }
+    };
+  }
+  const ruleCheck = validateSquadCompositionConfig(parsed.data);
+  if (!ruleCheck.valid) {
+    return {
+      status: 400,
+      body: { error: ruleCheck.error || "Invalid squad composition configuration." }
+    };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_update_squad_composition", {
+      p_session_id: sessionId,
+      p_min_squad_size: parsed.data.minSquadSize,
+      p_min_pool_a_players: parsed.data.minPoolAPlayers,
+      p_min_pool_b_players: parsed.data.minPoolBPlayers,
+      p_exact_pool_a_allocation: Boolean(parsed.data.exactPoolAAllocation)
+    });
+    if (error) {
+      const msg = error.message || "Failed to update squad composition settings.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : 400;
+      return { status, body: { error: msg } };
+    }
+    const { data: updatedSession } = await client.from("auction_sessions").select("*").eq("id", sessionId).single();
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: data,
+        session: updatedSession || null
+      }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleUpdateSquadComposition:", err);
+    return { status: 500, body: { error: err.message || "Internal server error." } };
+  }
+}
+async function handleUpdateSetupSquadComposition(rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const parsed = squadCompositionSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || "Validation Error";
+    return {
+      status: 400,
+      body: { error: firstIssue, details: parsed.error.format() }
+    };
+  }
+  const ruleCheck = validateSquadCompositionConfig(parsed.data);
+  if (!ruleCheck.valid) {
+    return {
+      status: 400,
+      body: { error: ruleCheck.error || "Invalid squad composition configuration." }
+    };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_save_setup_squad_composition", {
+      p_min_squad_size: parsed.data.minSquadSize,
+      p_min_pool_a_players: parsed.data.minPoolAPlayers,
+      p_min_pool_b_players: parsed.data.minPoolBPlayers,
+      p_exact_pool_a_allocation: Boolean(parsed.data.exactPoolAAllocation)
+    });
+    if (error) {
+      const msg = error.message || "Failed to save setup squad composition settings.";
+      const status = msg.includes("Access Denied") ? 403 : 400;
+      return { status, body: { error: msg } };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: data,
+        squadComposition: {
+          minSquadSize: Number(data?.min_squad_size ?? parsed.data.minSquadSize),
+          minPoolAPlayers: data?.min_pool_a_players === null || data?.min_pool_a_players === void 0 ? null : Number(data.min_pool_a_players),
+          minPoolBPlayers: Number(data?.min_pool_b_players ?? parsed.data.minPoolBPlayers),
+          exactPoolAAllocation: Boolean(data?.exact_pool_a_allocation ?? parsed.data.exactPoolAAllocation)
+        }
+      }
+    };
+  } catch (err) {
+    console.error("[SessionRoutes] Unexpected error in handleUpdateSetupSquadComposition:", err);
+    return { status: 500, body: { error: err.message || "Internal server error." } };
+  }
+}
 
 // src/server/routes/teamRoutes.ts
 import { z as z2 } from "zod";
 var uuidRegex2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var createTeamSchema = z2.object({
+  name: z2.string().trim().min(1, "Team name cannot be empty."),
+  captainName: z2.string().trim().min(1, "Captain name cannot be empty."),
+  captainRole: z2.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"], {
+    message: "Captain role must be Forward, Midfielder, Defender, or Goalkeeper."
+  }),
+  shortCode: z2.string().trim().max(6, "Short code must be at most 6 characters.").optional().nullable(),
+  logoPath: z2.string().trim().optional().nullable()
+});
 var updateTeamSchema = z2.object({
   name: z2.string().trim().min(1, "Team name cannot be empty."),
   captainName: z2.string().trim().min(1, "Captain name cannot be empty."),
@@ -621,7 +878,8 @@ async function handleGetSquadMembers(sessionId, teamId) {
         team:teams (
           id,
           name,
-          short_code
+          short_code,
+          logo_path
         )
       `).eq("session_id", sessionId).order("assigned_at", { ascending: true });
     if (teamId) {
@@ -647,9 +905,13 @@ async function handleGetSquadMembers(sessionId, teamId) {
     };
   }
 }
-async function handleGetTeams() {
+async function handleGetTeams(includeInactive = false) {
   try {
-    const { data: teams, error } = await serverSupabase.from("teams").select("*").order("name", { ascending: true });
+    let query = serverSupabase.from("teams").select("*").order("name", { ascending: true });
+    if (!includeInactive) {
+      query = query.eq("is_active", true);
+    }
+    const { data: teams, error } = await query;
     if (error) {
       return {
         status: 500,
@@ -664,6 +926,146 @@ async function handleGetTeams() {
     return {
       status: 500,
       body: { error: err.message || "Internal server error querying teams." }
+    };
+  }
+}
+async function handleCreateTeam(rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to add teams." }
+    };
+  }
+  const parsed = createTeamSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || "Validation Error";
+    return {
+      status: 400,
+      body: { error: firstIssue, details: parsed.error.format() }
+    };
+  }
+  const { name, captainName, captainRole, shortCode, logoPath } = parsed.data;
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_create_team", {
+      p_name: name,
+      p_captain_name: captainName,
+      p_captain_role: captainRole,
+      p_short_code: shortCode || null,
+      p_logo_path: logoPath || null
+    });
+    if (error) {
+      const msg = error.message || "Failed to create team.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("Duplicate") || msg.includes("Conflict") ? 409 : msg.includes("Validation Error") ? 400 : 500;
+      return { status, body: { error: msg } };
+    }
+    return {
+      status: 201,
+      body: {
+        status: "success",
+        team: data
+      }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleCreateTeam:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error creating team." }
+    };
+  }
+}
+async function handleRemoveTeam(teamId, sessionId, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to remove teams." }
+    };
+  }
+  if (!uuidRegex2.test(teamId)) {
+    return { status: 400, body: { error: "Invalid teamId (valid UUID required)." } };
+  }
+  if (sessionId && !uuidRegex2.test(sessionId)) {
+    return { status: 400, body: { error: "Invalid sessionId (valid UUID required)." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_remove_team", {
+      p_team_id: teamId,
+      p_session_id: sessionId || null
+    });
+    if (error) {
+      const msg = error.message || "Failed to remove team.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : msg.includes("Removal blocked") ? 409 : msg.includes("Validation Error") ? 400 : 500;
+      return { status, body: { error: msg } };
+    }
+    const deletableLogoPath = data?.deleted_logo_path;
+    if (deletableLogoPath && typeof deletableLogoPath === "string") {
+      await client.storage.from("player-photos").remove([deletableLogoPath]).catch(() => {
+      });
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: data
+      }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleRemoveTeam:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error removing team." }
+    };
+  }
+}
+async function handleRestoreTeam(teamId, sessionId, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to restore teams." }
+    };
+  }
+  if (!uuidRegex2.test(teamId)) {
+    return { status: 400, body: { error: "Invalid teamId (valid UUID required)." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data, error } = await client.rpc("osl_restore_team", {
+      p_team_id: teamId,
+      p_session_id: sessionId && uuidRegex2.test(sessionId) ? sessionId : null
+    });
+    if (error) {
+      const msg = error.message || "Failed to restore team.";
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : msg.includes("Conflict") ? 409 : 400;
+      return { status, body: { error: msg } };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: data
+      }
+    };
+  } catch (err) {
+    console.error("[TeamRoutes] Unexpected error in handleRestoreTeam:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error restoring team." }
     };
   }
 }
@@ -856,9 +1258,396 @@ async function handleRemoveRetainedPlayer(teamId, playerId, sessionId, authHeade
     };
   }
 }
+var ALLOWED_CAPTAIN_PHOTO_TYPES = /* @__PURE__ */ new Set(["image/jpeg", "image/png", "image/webp"]);
+var MAX_CAPTAIN_PHOTO_BYTES = 5 * 1024 * 1024;
+function validateCaptainPhotoBuffer(buffer, contentType) {
+  if (!ALLOWED_CAPTAIN_PHOTO_TYPES.has(contentType)) {
+    return {
+      valid: false,
+      error: "Unsupported image format. Only JPEG, PNG, and WebP images are allowed."
+    };
+  }
+  if (!buffer || buffer.length === 0) {
+    return { valid: false, error: "Uploaded image file is empty." };
+  }
+  if (buffer.length > MAX_CAPTAIN_PHOTO_BYTES) {
+    return { valid: false, error: "Image file size exceeds the 5 MB maximum limit." };
+  }
+  const isJpeg = buffer.length >= 3 && buffer[0] === 255 && buffer[1] === 216 && buffer[2] === 255;
+  const isPng = buffer.length >= 8 && buffer[0] === 137 && buffer[1] === 80 && buffer[2] === 78 && buffer[3] === 71;
+  const isWebp = buffer.length >= 12 && buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP";
+  if (contentType === "image/jpeg" && isJpeg) return { valid: true, ext: "jpg" };
+  if (contentType === "image/png" && isPng) return { valid: true, ext: "png" };
+  if (contentType === "image/webp" && isWebp) return { valid: true, ext: "webp" };
+  return {
+    valid: false,
+    error: "File contents do not match the declared image format."
+  };
+}
+async function handleUploadCaptainPhoto(teamId, rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to manage captain photographs." }
+    };
+  }
+  if (!uuidRegex2.test(teamId)) {
+    return { status: 400, body: { error: "Invalid teamId (valid UUID required)." } };
+  }
+  const contentType = typeof rawBody?.contentType === "string" ? rawBody.contentType.trim() : "";
+  const base64Data = typeof rawBody?.base64Data === "string" ? rawBody.base64Data.trim() : "";
+  if (!base64Data) {
+    return { status: 400, body: { error: "Image payload is required." } };
+  }
+  const cleanedBase64 = base64Data.replace(/^data:[^;]+;base64,/, "");
+  const buffer = Buffer.from(cleanedBase64, "base64");
+  const validation = validateCaptainPhotoBuffer(buffer, contentType);
+  if (!validation.valid || !validation.ext) {
+    return { status: 400, body: { error: validation.error || "Invalid image file." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const objectPath = `captains/${teamId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${validation.ext}`;
+    const { error: uploadErr } = await client.storage.from("player-photos").upload(objectPath, buffer, {
+      cacheControl: "3600",
+      upsert: false,
+      contentType
+    });
+    if (uploadErr) {
+      return {
+        status: 400,
+        body: { error: uploadErr.message || "Failed to upload captain photograph to storage." }
+      };
+    }
+    const { data: rpcData, error: rpcErr } = await client.rpc("osl_update_team_captain_photo", {
+      p_team_id: teamId,
+      p_captain_photo_path: objectPath
+    });
+    if (rpcErr) {
+      await client.storage.from("player-photos").remove([objectPath]).catch(() => {
+      });
+      return {
+        status: 400,
+        body: { error: rpcErr.message || "Failed to save captain photograph reference." }
+      };
+    }
+    const oldPath = rpcData?.old_photo_path;
+    if (oldPath && typeof oldPath === "string" && oldPath !== objectPath) {
+      await client.storage.from("player-photos").remove([oldPath]).catch(() => {
+      });
+    }
+    const { data: publicUrlData } = client.storage.from("player-photos").getPublicUrl(objectPath);
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        captainPhotoPath: objectPath,
+        captainPhotoUrl: publicUrlData?.publicUrl || null
+      }
+    };
+  } catch (err) {
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error uploading captain photograph." }
+    };
+  }
+}
+var validateTeamLogoBuffer = validateCaptainPhotoBuffer;
+async function handleUploadTeamLogo(teamId, rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to manage team logos." }
+    };
+  }
+  if (!uuidRegex2.test(teamId)) {
+    return { status: 400, body: { error: "Invalid teamId (valid UUID required)." } };
+  }
+  const contentType = typeof rawBody?.contentType === "string" ? rawBody.contentType.trim() : "";
+  const base64Data = typeof rawBody?.base64Data === "string" ? rawBody.base64Data.trim() : "";
+  if (!base64Data) {
+    return { status: 400, body: { error: "Image payload is required." } };
+  }
+  const cleanedBase64 = base64Data.replace(/^data:[^;]+;base64,/, "");
+  const buffer = Buffer.from(cleanedBase64, "base64");
+  const validation = validateTeamLogoBuffer(buffer, contentType);
+  if (!validation.valid || !validation.ext) {
+    return { status: 400, body: { error: validation.error || "Invalid team logo file." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const objectPath = `logos/${teamId}/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${validation.ext}`;
+    const { error: uploadErr } = await client.storage.from("player-photos").upload(objectPath, buffer, {
+      cacheControl: "3600",
+      upsert: false,
+      contentType
+    });
+    if (uploadErr) {
+      return {
+        status: 400,
+        body: { error: uploadErr.message || "Failed to upload team logo to storage." }
+      };
+    }
+    const { data: rpcData, error: rpcErr } = await client.rpc("osl_update_team_logo", {
+      p_team_id: teamId,
+      p_logo_path: objectPath
+    });
+    if (rpcErr) {
+      await client.storage.from("player-photos").remove([objectPath]).catch(() => {
+      });
+      return {
+        status: 400,
+        body: { error: rpcErr.message || "Failed to save team logo reference." }
+      };
+    }
+    const oldPath = rpcData?.old_logo_path;
+    const canDeleteOld = Boolean(rpcData?.can_delete_old);
+    if (canDeleteOld && oldPath && typeof oldPath === "string" && oldPath !== objectPath) {
+      await client.storage.from("player-photos").remove([oldPath]).catch(() => {
+      });
+    }
+    const { data: publicUrlData } = client.storage.from("player-photos").getPublicUrl(objectPath);
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        logoPath: objectPath,
+        logoUrl: publicUrlData?.publicUrl || null
+      }
+    };
+  } catch (err) {
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error uploading team logo." }
+    };
+  }
+}
+async function handleRemoveTeamLogo(teamId, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to manage team logos." }
+    };
+  }
+  if (!uuidRegex2.test(teamId)) {
+    return { status: 400, body: { error: "Invalid teamId (valid UUID required)." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const { data: rpcData, error: rpcErr } = await client.rpc("osl_update_team_logo", {
+      p_team_id: teamId,
+      p_logo_path: null
+    });
+    if (rpcErr) {
+      return {
+        status: 400,
+        body: { error: rpcErr.message || "Failed to remove team logo reference." }
+      };
+    }
+    const oldPath = rpcData?.old_logo_path;
+    const canDeleteOld = Boolean(rpcData?.can_delete_old);
+    if (canDeleteOld && oldPath && typeof oldPath === "string") {
+      await client.storage.from("player-photos").remove([oldPath]).catch(() => {
+      });
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        teamId,
+        logoPath: null
+      }
+    };
+  } catch (err) {
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error removing team logo." }
+    };
+  }
+}
+
+// src/server/routes/captainRoutes.ts
+import { z as z3 } from "zod";
+var uuidRegex3 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var provisionCaptainSchema = z3.object({
+  teamId: z3.string().regex(uuidRegex3, "Valid teamId UUID is required."),
+  email: z3.string().trim().email("A valid email address is required."),
+  password: z3.string().min(8, "Captain password must be at least 8 characters long.").max(128, "Password exceeds maximum length.")
+});
+async function handleGetCaptains(authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const token = authHeader.replace(/^Bearer\s+/i, "").trim();
+  const client = getAuthenticatedServerSupabase(token);
+  try {
+    const [teamsRes, capRes] = await Promise.all([
+      client.from("teams").select("id, name, short_code, captain_name, captain_photo_path").order("name"),
+      client.from("app_captain_users").select("user_id, team_id, email, captain_name, granted_at")
+    ]);
+    if (teamsRes.error) {
+      return { status: 500, body: { error: teamsRes.error.message } };
+    }
+    const capByTeam = /* @__PURE__ */ new Map();
+    for (const row of capRes.data || []) {
+      capByTeam.set(row.team_id, row);
+    }
+    const captains = (teamsRes.data || []).map((t) => {
+      const cap = capByTeam.get(t.id);
+      return {
+        teamId: t.id,
+        teamName: t.name,
+        shortCode: t.short_code,
+        captainName: t.captain_name,
+        captainPhotoPath: t.captain_photo_path || null,
+        provisioned: Boolean(cap),
+        userId: cap?.user_id || null,
+        email: cap?.email || null,
+        grantedAt: cap?.granted_at || null
+      };
+    });
+    return {
+      status: 200,
+      body: {
+        captains,
+        provisioningEnabled: Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim())
+      }
+    };
+  } catch (err) {
+    return { status: 500, body: { error: err.message || "Failed to load captain accounts." } };
+  }
+}
+async function handleProvisionCaptain(rawBody, authHeader) {
+  const auth = await verifyUserAuth(authHeader);
+  if (!auth.authenticated || !auth.user) {
+    return { status: 401, body: { error: "Unauthorized: Authentication required." } };
+  }
+  if (!auth.user.isAdmin) {
+    return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
+  }
+  const parsed = provisionCaptainSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return {
+      status: 400,
+      body: { error: parsed.error.issues[0]?.message || "Validation Error" }
+    };
+  }
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (!serviceRoleKey) {
+    return {
+      status: 503,
+      body: {
+        error: "Server-side captain provisioning requires SUPABASE_SERVICE_ROLE_KEY to be configured in the server environment."
+      }
+    };
+  }
+  const { teamId, email, password } = parsed.data;
+  const normalizedEmail = email.toLowerCase();
+  try {
+    const { data: team, error: teamErr } = await serverSupabase.from("teams").select("id, name, captain_name").eq("id", teamId).single();
+    if (teamErr || !team) {
+      return { status: 404, body: { error: "Team not found." } };
+    }
+    const { data: existingCap } = await serverSupabase.from("app_captain_users").select("user_id, email").eq("team_id", teamId).maybeSingle();
+    let userId;
+    if (existingCap?.user_id) {
+      const { data: updated, error: updateErr } = await serverSupabase.auth.admin.updateUserById(
+        existingCap.user_id,
+        {
+          email: normalizedEmail,
+          password,
+          email_confirm: true,
+          app_metadata: { role: "captain", team_id: team.id },
+          user_metadata: { captain_name: team.captain_name, team_name: team.name }
+        }
+      );
+      if (updateErr || !updated?.user) {
+        return {
+          status: 400,
+          body: { error: updateErr?.message || "Failed to update captain Auth account." }
+        };
+      }
+      userId = updated.user.id;
+    } else {
+      const { data: created, error: createErr } = await serverSupabase.auth.admin.createUser({
+        email: normalizedEmail,
+        password,
+        email_confirm: true,
+        app_metadata: { role: "captain", team_id: team.id },
+        user_metadata: { captain_name: team.captain_name, team_name: team.name }
+      });
+      if (createErr || !created?.user) {
+        return {
+          status: 400,
+          body: { error: createErr?.message || "Failed to create captain Auth account." }
+        };
+      }
+      userId = created.user.id;
+    }
+    const { data: adminConflict } = await serverSupabase.from("app_admin_users").select("user_id").eq("user_id", userId).maybeSingle();
+    if (adminConflict) {
+      return {
+        status: 409,
+        body: { error: "Cannot assign an administrator account as a team captain." }
+      };
+    }
+    const { error: upsertErr } = await serverSupabase.from("app_captain_users").upsert(
+      {
+        user_id: userId,
+        team_id: team.id,
+        email: normalizedEmail,
+        captain_name: team.captain_name
+      },
+      { onConflict: "team_id" }
+    );
+    if (upsertErr) {
+      return {
+        status: 400,
+        body: { error: upsertErr.message || "Failed to register captain team binding." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        captain: {
+          userId,
+          teamId: team.id,
+          teamName: team.name,
+          captainName: team.captain_name,
+          email: normalizedEmail
+        }
+      }
+    };
+  } catch (err) {
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error provisioning captain account." }
+    };
+  }
+}
 
 // src/server/routes/lotRoutes.ts
-var uuidRegex3 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var uuidRegex4 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function mapLotToResponse(lot) {
   const bids = Array.isArray(lot.bids) ? lot.bids.sort((a, b) => (a.bid_sequence || 0) - (b.bid_sequence || 0)).map((b) => ({
     id: b.id,
@@ -883,7 +1672,7 @@ function mapLotToResponse(lot) {
       role: lot.player.role,
       roleDetail: lot.player.role_detail || lot.player.role,
       pool: lot.player.pool,
-      dept: lot.player.dept || "OSL Athlete",
+      dept: lot.player.dept || "OSL Player",
       photoUrl: lot.player.photo_url || "",
       photoPath: lot.player.photo_path || null,
       isCaptain: Boolean(lot.player.is_captain),
@@ -906,7 +1695,7 @@ async function handleDrawNextPlayer(sessionId, authHeader) {
       body: { error: "Forbidden: Administrator privileges required to draw auction lots." }
     };
   }
-  if (!sessionId || !uuidRegex3.test(sessionId)) {
+  if (!sessionId || !uuidRegex4.test(sessionId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required parameter: sessionId (valid UUID required)." }
@@ -1046,7 +1835,7 @@ async function handleDrawNextPlayer(sessionId, authHeader) {
   }
 }
 async function handleGetActiveLot(sessionId) {
-  if (!sessionId || !uuidRegex3.test(sessionId)) {
+  if (!sessionId || !uuidRegex4.test(sessionId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
@@ -1099,7 +1888,7 @@ async function handleGetActiveLot(sessionId) {
   }
 }
 async function handleGetLotHistory(sessionId) {
-  if (!sessionId || !uuidRegex3.test(sessionId)) {
+  if (!sessionId || !uuidRegex4.test(sessionId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
@@ -1219,7 +2008,7 @@ async function handleMarkLotSold(lotId, body, authHeader) {
       body: { error: "Forbidden: Administrator privileges required to settle lots." }
     };
   }
-  if (!lotId || !uuidRegex3.test(lotId)) {
+  if (!lotId || !uuidRegex4.test(lotId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required parameter: lotId (valid UUID required)." }
@@ -1227,7 +2016,7 @@ async function handleMarkLotSold(lotId, body, authHeader) {
   }
   const winningTeamId = body?.winningTeamId;
   const finalPrice = Number(body?.finalPrice);
-  if (!winningTeamId || !uuidRegex3.test(winningTeamId)) {
+  if (!winningTeamId || !uuidRegex4.test(winningTeamId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required parameter: winningTeamId (valid UUID required)." }
@@ -1320,7 +2109,7 @@ async function handleMarkLotUnsold(lotId, authHeader) {
       body: { error: "Forbidden: Administrator privileges required to settle lots." }
     };
   }
-  if (!lotId || !uuidRegex3.test(lotId)) {
+  if (!lotId || !uuidRegex4.test(lotId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required parameter: lotId (valid UUID required)." }
@@ -1387,7 +2176,7 @@ async function handleRecordBid(lotId, body, authHeader) {
       body: { error: "Forbidden: Administrator privileges required to record bids." }
     };
   }
-  if (!lotId || !uuidRegex3.test(lotId)) {
+  if (!lotId || !uuidRegex4.test(lotId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required parameter: lotId (valid UUID required)." }
@@ -1395,7 +2184,7 @@ async function handleRecordBid(lotId, body, authHeader) {
   }
   const teamId = body?.teamId;
   const amount = Number(body?.amount);
-  if (!teamId || !uuidRegex3.test(teamId)) {
+  if (!teamId || !uuidRegex4.test(teamId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required parameter: teamId (valid UUID required)." }
@@ -1437,10 +2226,58 @@ async function handleRecordBid(lotId, body, authHeader) {
     };
   }
 }
+async function handleUndoLastBid(lotId, authHeader) {
+  const authResult = await verifyUserAuth(authHeader);
+  if (!authResult.authenticated || !authResult.user) {
+    return {
+      status: 401,
+      body: { error: "Unauthorized: Authentication required." }
+    };
+  }
+  if (!authResult.user.isAdmin) {
+    return {
+      status: 403,
+      body: { error: "Forbidden: Administrator privileges required to undo bids." }
+    };
+  }
+  if (!lotId || !uuidRegex4.test(lotId)) {
+    return {
+      status: 400,
+      body: { error: "Invalid or missing required parameter: lotId (valid UUID required)." }
+    };
+  }
+  const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
+  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  try {
+    const { data: undoResult, error: undoErr } = await client.rpc("osl_undo_last_bid", {
+      p_lot_id: lotId
+    });
+    if (undoErr) {
+      console.error("[LotRoutes] Error executing osl_undo_last_bid:", undoErr);
+      return {
+        status: 400,
+        body: { error: undoErr.message || "Database error undoing last bid." }
+      };
+    }
+    return {
+      status: 200,
+      body: {
+        status: "success",
+        result: undoResult
+      }
+    };
+  } catch (err) {
+    console.error("[LotRoutes] Unexpected error in handleUndoLastBid:", err);
+    return {
+      status: 500,
+      body: { error: err.message || "Internal server error while undoing last bid." }
+    };
+  }
+}
 
 // src/server/routes/playerRoutes.ts
-import { z as z3 } from "zod";
-var uuidRegex4 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+import { z as z4 } from "zod";
+var uuidRegex5 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 async function findStagingNameConflict(client, candidateName, excludeStagingId) {
   const normalized = candidateName.trim().toLowerCase();
   const [stagedRes, teamsRes, retainedRes] = await Promise.all([
@@ -1474,30 +2311,30 @@ async function findStagingNameConflict(client, candidateName, excludeStagingId) 
   }
   return null;
 }
-var createPlayerSchema = z3.object({
-  name: z3.string().trim().min(1, "Player name is required."),
-  role: z3.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"]),
-  roleDetail: z3.string().trim().optional().nullable(),
-  pool: z3.enum(["Pool A", "Pool B"]).default("Pool A"),
-  dept: z3.string().trim().optional().nullable(),
-  photoUrl: z3.string().trim().url("Photo URL must be a valid URL.").optional().nullable().or(z3.literal("")),
-  photoPath: z3.string().trim().optional().nullable(),
-  isCaptain: z3.boolean().optional().default(false),
-  isRetained: z3.boolean().optional().default(false),
-  notes: z3.string().trim().optional().nullable()
+var createPlayerSchema = z4.object({
+  name: z4.string().trim().min(1, "Player name is required."),
+  role: z4.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"]),
+  roleDetail: z4.string().trim().optional().nullable(),
+  pool: z4.enum(["Pool A", "Pool B"]).default("Pool A"),
+  dept: z4.string().trim().optional().nullable(),
+  photoUrl: z4.string().trim().url("Photo URL must be a valid URL.").optional().nullable().or(z4.literal("")),
+  photoPath: z4.string().trim().optional().nullable(),
+  isCaptain: z4.boolean().optional().default(false),
+  isRetained: z4.boolean().optional().default(false),
+  notes: z4.string().trim().optional().nullable()
 });
-var updatePlayerSchema = z3.object({
-  name: z3.string().trim().min(1, "Player name cannot be empty.").optional(),
-  role: z3.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"]).optional(),
-  roleDetail: z3.string().trim().optional().nullable(),
-  pool: z3.enum(["Pool A", "Pool B"]).optional(),
-  dept: z3.string().trim().optional().nullable(),
-  photoUrl: z3.string().trim().url("Photo URL must be a valid URL.").optional().nullable().or(z3.literal("")),
-  photoPath: z3.string().trim().optional().nullable(),
-  notes: z3.string().trim().optional().nullable()
+var updatePlayerSchema = z4.object({
+  name: z4.string().trim().min(1, "Player name cannot be empty.").optional(),
+  role: z4.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"]).optional(),
+  roleDetail: z4.string().trim().optional().nullable(),
+  pool: z4.enum(["Pool A", "Pool B"]).optional(),
+  dept: z4.string().trim().optional().nullable(),
+  photoUrl: z4.string().trim().url("Photo URL must be a valid URL.").optional().nullable().or(z4.literal("")),
+  photoPath: z4.string().trim().optional().nullable(),
+  notes: z4.string().trim().optional().nullable()
 });
 async function handleGetPlayers(sessionId, scope, authHeader) {
-  if (sessionId && !uuidRegex4.test(sessionId)) {
+  if (sessionId && !uuidRegex5.test(sessionId)) {
     return {
       status: 400,
       body: { error: "Invalid query parameter: sessionId must be a valid UUID." }
@@ -1702,7 +2539,7 @@ async function handleUpdatePlayer(playerId, rawBody, authHeader) {
   if (!auth.user.isAdmin) {
     return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
   }
-  if (!uuidRegex4.test(playerId)) {
+  if (!uuidRegex5.test(playerId)) {
     return { status: 400, body: { error: "Invalid player ID (valid UUID required)." } };
   }
   const parsed = updatePlayerSchema.safeParse(rawBody);
@@ -1770,7 +2607,7 @@ async function handleDeletePlayer(playerId, authHeader) {
   if (!auth.user.isAdmin) {
     return { status: 403, body: { error: "Forbidden: Administrator privileges required." } };
   }
-  if (!uuidRegex4.test(playerId)) {
+  if (!uuidRegex5.test(playerId)) {
     return { status: 400, body: { error: "Invalid player ID (valid UUID required)." } };
   }
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
@@ -1849,19 +2686,19 @@ async function handleEmergencyRemoveStagedPlayers(authHeader) {
 }
 
 // src/server/routes/poolRoutes.ts
-import { z as z4 } from "zod";
-var uuidRegex5 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-var poolConfigItemSchema = z4.object({
-  poolName: z4.enum(["Pool A", "Pool B", "Unsold Final"]),
-  basePrice: z4.number().nonnegative("Base price must be non-negative."),
-  minBidIncrement: z4.number().positive("Minimum bid increment must be positive.")
+import { z as z5 } from "zod";
+var uuidRegex6 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+var poolConfigItemSchema = z5.object({
+  poolName: z5.enum(["Pool A", "Pool B", "Unsold Final"]),
+  basePrice: z5.number().nonnegative("Base price must be non-negative."),
+  minBidIncrement: z5.number().positive("Minimum bid increment must be positive.")
 });
-var updatePoolConfigsSchema = z4.object({
-  sessionId: z4.string().regex(uuidRegex5, "Valid sessionId UUID is required."),
-  configurations: z4.array(poolConfigItemSchema).min(1, "At least one pool configuration is required.")
+var updatePoolConfigsSchema = z5.object({
+  sessionId: z5.string().regex(uuidRegex6, "Valid sessionId UUID is required."),
+  configurations: z5.array(poolConfigItemSchema).min(1, "At least one pool configuration is required.")
 });
 async function handleGetPoolConfigurations(sessionId) {
-  if (!sessionId || !uuidRegex5.test(sessionId)) {
+  if (!sessionId || !uuidRegex6.test(sessionId)) {
     return {
       status: 400,
       body: { error: "Invalid or missing required query parameter: sessionId (valid UUID required)." }
@@ -1921,6 +2758,40 @@ async function handleUpdatePoolConfigurations(rawBody, authHeader) {
         }
       };
     }
+    const poolBCfg = configurations.find((c) => c.poolName === "Pool B");
+    if (poolBCfg) {
+      const [sessRes, balRes, squadRes] = await Promise.all([
+        client.from("auction_sessions").select("min_squad_size, min_pool_a_players, min_pool_b_players").eq("id", sessionId).single(),
+        client.from("team_purse_balances").select("team_id, team_name, remaining_purse").eq("session_id", sessionId),
+        client.from("team_squad_members").select("team_id, acquisition_type, player:players(pool)").eq("session_id", sessionId)
+      ]);
+      if (sessRes.data && balRes.data && squadRes.data) {
+        const composition = {
+          minSquadSize: Number(sessRes.data.min_squad_size ?? 1),
+          minPoolAPlayers: sessRes.data.min_pool_a_players === null || sessRes.data.min_pool_a_players === void 0 ? null : Number(sessRes.data.min_pool_a_players),
+          minPoolBPlayers: Number(sessRes.data.min_pool_b_players ?? 0)
+        };
+        const mappedMembers = squadRes.data.map((sm) => ({
+          teamId: sm.team_id,
+          isCaptain: sm.acquisition_type === "captain",
+          isRetained: sm.acquisition_type === "retained",
+          pool: sm.player?.pool === "Pool B" ? "Pool B" : "Pool A"
+        }));
+        for (const team of balRes.data) {
+          const counts = computeTeamSquadCounts(team.team_id, mappedMembers);
+          const reserved = calculateReservedPurse(composition, counts, poolBCfg.basePrice);
+          const remaining = Number(team.remaining_purse);
+          if (remaining < reserved) {
+            return {
+              status: 400,
+              body: {
+                error: `Pool B base price \u20B9${poolBCfg.basePrice.toLocaleString("en-IN")} rejected: Team ${team.team_name} has remaining purse \u20B9${remaining.toLocaleString("en-IN")}, below required reserve \u20B9${reserved.toLocaleString("en-IN")}.`
+              }
+            };
+          }
+        }
+      }
+    }
     const rows = configurations.map((c) => ({
       session_id: sessionId,
       pool_name: c.poolName,
@@ -1952,7 +2823,7 @@ async function handleUpdatePoolConfigurations(rawBody, authHeader) {
 }
 
 // src/server/router.ts
-function parseBody(req) {
+function parseBody(req, maxBytes = 1e6) {
   const preParsed = req.body;
   if (req.readableEnded && preParsed !== void 0) {
     if (typeof preParsed === "string") {
@@ -1969,7 +2840,7 @@ function parseBody(req) {
     let body = "";
     req.on("data", (chunk) => {
       body += chunk.toString();
-      if (body.length > 1e6) {
+      if (body.length > maxBytes) {
         req.destroy();
         reject(new Error("Payload too large"));
       }
@@ -2076,7 +2947,20 @@ async function handleApiRequest(req, res) {
       return;
     }
     if (pathname === "/api/teams" && method === "GET") {
-      const result = await handleGetTeams();
+      const includeInactive = reqUrl.searchParams.get("includeInactive") === "true";
+      const result = await handleGetTeams(includeInactive);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/teams" && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleCreateTeam(body, authHeader);
       reply(result.status, result.body);
       return;
     }
@@ -2134,6 +3018,13 @@ async function handleApiRequest(req, res) {
       reply(result.status, result.body);
       return;
     }
+    const undoBidLotMatch = pathname.match(/^\/api\/lots\/([0-9a-fA-F-]+)\/undo-bid$/);
+    if (undoBidLotMatch && method === "POST") {
+      const lotId = undoBidLotMatch[1];
+      const result = await handleUndoLastBid(lotId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
     const patchTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)$/);
     if (patchTeamMatch && method === "PATCH") {
       const teamId = patchTeamMatch[1];
@@ -2145,6 +3036,19 @@ async function handleApiRequest(req, res) {
         return;
       }
       const result = await handleUpdateTeam(teamId, body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (patchTeamMatch && method === "DELETE") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const result = await handleRemoveTeam(patchTeamMatch[1], sessionId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const restoreTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/restore$/);
+    if (restoreTeamMatch && method === "POST") {
+      const sessionId = reqUrl.searchParams.get("sessionId");
+      const result = await handleRestoreTeam(restoreTeamMatch[1], sessionId, authHeader);
       reply(result.status, result.body);
       return;
     }
@@ -2172,6 +3076,54 @@ async function handleApiRequest(req, res) {
         sessionId,
         authHeader
       );
+      reply(result.status, result.body);
+      return;
+    }
+    const captainPhotoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/captain-photo$/);
+    if (captainPhotoMatch && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req, 8 * 1024 * 1024);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUploadCaptainPhoto(captainPhotoMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    const teamLogoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/logo$/);
+    if (teamLogoMatch && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req, 8 * 1024 * 1024);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUploadTeamLogo(teamLogoMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (teamLogoMatch && method === "DELETE") {
+      const result = await handleRemoveTeamLogo(teamLogoMatch[1], authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/admin/captains" && method === "GET") {
+      const result = await handleGetCaptains(authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/admin/captains" && method === "POST") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleProvisionCaptain(body, authHeader);
       reply(result.status, result.body);
       return;
     }
@@ -2297,6 +3249,25 @@ async function handleApiRequest(req, res) {
       reply(result.status, result.body);
       return;
     }
+    const squadCompositionMatch = pathname.match(
+      /^\/api\/sessions\/([0-9a-fA-F-]+)\/squad-composition$/
+    );
+    if (squadCompositionMatch && method === "PATCH") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUpdateSquadComposition(
+        squadCompositionMatch[1],
+        body,
+        authHeader
+      );
+      reply(result.status, result.body);
+      return;
+    }
     if (pathname === "/api/setup/settings" && method === "GET") {
       const result = await handleGetSetupSettings();
       reply(result.status, result.body);
@@ -2311,6 +3282,18 @@ async function handleApiRequest(req, res) {
         return;
       }
       const result = await handleUpdateSetupSettings(body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+    if (pathname === "/api/setup/squad-composition" && method === "PATCH") {
+      let body;
+      try {
+        body = await parseBody(req);
+      } catch (err) {
+        reply(400, { error: err.message || "Invalid JSON body" });
+        return;
+      }
+      const result = await handleUpdateSetupSquadComposition(body, authHeader);
       reply(result.status, result.body);
       return;
     }

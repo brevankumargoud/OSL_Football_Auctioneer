@@ -5,12 +5,16 @@ interface PlayerPhotoFieldProps {
   previewUrl: string | null;
   onSelectFile: (file: File | null, localPreviewUrl: string | null) => void;
   disabled?: boolean;
+  label?: string;
+  variant?: 'player' | 'logo';
 }
 
 export const PlayerPhotoField: React.FC<PlayerPhotoFieldProps> = ({
   previewUrl,
   onSelectFile,
   disabled = false,
+  label = 'Player Photo',
+  variant = 'player',
 }) => {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [photoError, setPhotoError] = useState<string | null>(null);
@@ -42,7 +46,7 @@ export const PlayerPhotoField: React.FC<PlayerPhotoFieldProps> = ({
   return (
     <div>
       <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1.5">
-        Player Photo
+        {label}
       </label>
 
       <div className="bg-[#101418] border border-[#343D48] rounded-lg p-3 flex items-center gap-4">
@@ -51,12 +55,16 @@ export const PlayerPhotoField: React.FC<PlayerPhotoFieldProps> = ({
           {previewUrl ? (
             <img
               src={previewUrl}
-              alt="Player preview"
-              className="w-full h-full object-cover object-top"
+              alt={variant === 'logo' ? 'Team logo preview' : 'Player preview'}
+              className={
+                variant === 'logo'
+                  ? 'w-full h-full object-contain p-1'
+                  : 'w-full h-full object-cover object-top'
+              }
             />
           ) : (
             <span className="material-symbols-outlined text-2xl text-[#8E98A5]/50">
-              person
+              {variant === 'logo' ? 'shield' : 'person'}
             </span>
           )}
         </div>
@@ -81,7 +89,15 @@ export const PlayerPhotoField: React.FC<PlayerPhotoFieldProps> = ({
               <span className="material-symbols-outlined text-[15px] text-[#C7F36B]">
                 {previewUrl ? 'sync' : 'upload'}
               </span>
-              <span>{previewUrl ? 'Replace Photo' : 'Upload Photo'}</span>
+              <span>
+                {previewUrl
+                  ? variant === 'logo'
+                    ? 'Replace Logo'
+                    : 'Replace Photo'
+                  : variant === 'logo'
+                  ? 'Upload Logo'
+                  : 'Upload Photo'}
+              </span>
             </button>
 
             {previewUrl && (

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
 import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
+import { TeamLogo } from '../components/TeamLogo';
 
 export const AuctionHistoryUnsold: React.FC = () => {
   const { state, activeSession } = useAuction();
@@ -15,12 +16,13 @@ export const AuctionHistoryUnsold: React.FC = () => {
   const soldCount = displayedHistory.filter((h) => h.outcome === 'sold').length;
 
   const teamNames = state.teams.map((t) => t.name).filter(Boolean);
+  const teamByName = new Map(state.teams.map((t) => [t.name.trim().toLowerCase(), t]));
   const formattedTeamsList =
     !isDraftUnstarted && teamNames.length > 0
       ? teamNames.length === 1
         ? teamNames[0]
         : `${teamNames.slice(0, -1).join(', ')}, and ${teamNames[teamNames.length - 1]}`
-      : 'the 5 participating franchises';
+      : 'the participating franchises';
 
   // Filtered history based on outcome pills and search query
   const filteredHistory = displayedHistory.filter((item) => {
@@ -78,7 +80,7 @@ export const AuctionHistoryUnsold: React.FC = () => {
             )}
           </div>
           <p className="font-body text-text-muted text-base mt-2 max-w-4xl">
-            Official transaction ledger of settled bouts across 5 franchises: {formattedTeamsList}. Use filters to view sold lots or queued unsold records.
+            Official transaction ledger of settled bouts across {state.teams.length} {state.teams.length === 1 ? 'franchise' : 'franchises'}: {formattedTeamsList}. Use filters to view sold lots or queued unsold records.
           </p>
         </div>
 
@@ -221,9 +223,21 @@ export const AuctionHistoryUnsold: React.FC = () => {
                         </td>
                         <td className="py-3.5 px-4">
                           {isSold ? (
-                            <span className="font-display font-bold uppercase tracking-wide text-white">
-                              {item.winningTeam}
-                            </span>
+                            <div className="flex items-center gap-2">
+                              {item.winningTeam && (
+                                <TeamLogo
+                                  logoUrl={teamByName.get(item.winningTeam.trim().toLowerCase())?.logoUrl}
+                                  teamName={item.winningTeam}
+                                  shortCode={teamByName.get(item.winningTeam.trim().toLowerCase())?.shortCode}
+                                  sizeClass="w-7 h-7"
+                                  roundedClass="rounded-md"
+                                  textClass="text-[9px]"
+                                />
+                              )}
+                              <span className="font-display font-bold uppercase tracking-wide text-white">
+                                {item.winningTeam}
+                              </span>
+                            </div>
                           ) : (
                             <span className="font-mono text-xs bg-surface-dark px-2 py-0.5 rounded border border-surface-border/60 text-accent-amber">
                               Queued Final Round

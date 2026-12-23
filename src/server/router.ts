@@ -18,10 +18,15 @@ import {
   handleGetTeamPurseBalances,
   handleGetSquadMembers,
   handleGetTeams,
+  handleCreateTeam,
   handleUpdateTeam,
+  handleRemoveTeam,
+  handleRestoreTeam,
   handleAddRetainedPlayer,
   handleRemoveRetainedPlayer,
   handleUploadCaptainPhoto,
+  handleUploadTeamLogo,
+  handleRemoveTeamLogo,
 } from './routes/teamRoutes.ts';
 import {
   handleGetCaptains,
@@ -217,9 +222,24 @@ export async function handleApiRequest(
       return;
     }
 
-    // 6. Teams List route: GET /api/teams
+    // 6. Teams List route: GET /api/teams (?includeInactive=true)
     if (pathname === '/api/teams' && method === 'GET') {
-      const result = await handleGetTeams();
+      const includeInactive = reqUrl.searchParams.get('includeInactive') === 'true';
+      const result = await handleGetTeams(includeInactive);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 6b. Create Team route: POST /api/teams (Admin Protected)
+    if (pathname === '/api/teams' && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleCreateTeam(body, authHeader);
       reply(result.status, result.body);
       return;
     }
@@ -313,6 +333,23 @@ export async function handleApiRequest(
       return;
     }
 
+    // 12a. Remove Team route: DELETE /api/teams/:id?sessionId=<UUID?> (Admin Protected)
+    if (patchTeamMatch && method === 'DELETE') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleRemoveTeam(patchTeamMatch[1], sessionId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 12a-2. Restore Deactivated Team route: POST /api/teams/:id/restore (Admin Protected)
+    const restoreTeamMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/restore$/);
+    if (restoreTeamMatch && method === 'POST') {
+      const sessionId = reqUrl.searchParams.get('sessionId');
+      const result = await handleRestoreTeam(restoreTeamMatch[1], sessionId, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
     // 12b. Add Retained Player route: POST /api/teams/:id/retained
     const addRetainedMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/retained$/);
     if (addRetainedMatch && method === 'POST') {
@@ -355,6 +392,27 @@ export async function handleApiRequest(
         return;
       }
       const result = await handleUploadCaptainPhoto(captainPhotoMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    // 12d-2. Upload/Remove Dedicated Team Logo routes: POST/DELETE /api/teams/:id/logo (Admin Protected)
+    const teamLogoMatch = pathname.match(/^\/api\/teams\/([0-9a-fA-F-]+)\/logo$/);
+    if (teamLogoMatch && method === 'POST') {
+      let body: any;
+      try {
+        body = await parseBody(req, 8 * 1024 * 1024);
+      } catch (err: any) {
+        reply(400, { error: err.message || 'Invalid JSON body' });
+        return;
+      }
+      const result = await handleUploadTeamLogo(teamLogoMatch[1], body, authHeader);
+      reply(result.status, result.body);
+      return;
+    }
+
+    if (teamLogoMatch && method === 'DELETE') {
+      const result = await handleRemoveTeamLogo(teamLogoMatch[1], authHeader);
       reply(result.status, result.body);
       return;
     }

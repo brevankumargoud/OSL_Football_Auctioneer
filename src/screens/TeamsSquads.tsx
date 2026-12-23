@@ -8,6 +8,8 @@ import { uploadPlayerPhoto, deletePlayerPhoto } from '../lib/storageService';
 import { Modal } from '../components/Modal';
 import { PlayerPhotoField } from '../components/PlayerPhotoField';
 import { PlayerDossierModal } from '../components/PlayerDossierModal';
+import { TeamLogo } from '../components/TeamLogo';
+import { getResponsiveTeamGridClass } from '../utils/teamCardLayout';
 
 const CaptainAvatar: React.FC<{
   photoUrl?: string;
@@ -277,15 +279,15 @@ export const TeamsSquads: React.FC = () => {
         )}
       </div>
 
-      {/* 3. FIVE TEAMS OVERVIEW / SELECTOR */}
+      {/* 3. PARTICIPATING TEAMS OVERVIEW / SELECTOR */}
       <section>
         <div className="flex items-center justify-between mb-3">
           <span className="font-headline text-sm font-bold uppercase tracking-wider text-text-muted">
-            Participating Teams
+            Participating Teams ({state.teams.length})
           </span>
           <span className="font-mono text-xs text-text-muted">Click team to inspect roster</span>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        <div className={`grid ${getResponsiveTeamGridClass(state.teams.length)} gap-3`}>
           {state.teams.map((team) => {
             const isSelected = team.id === selectedTeamId;
             return (
@@ -293,25 +295,46 @@ export const TeamsSquads: React.FC = () => {
                 key={team.id}
                 type="button"
                 onClick={() => setSelectedTeamId(team.id)}
-                className={`team-card text-left p-4 rounded-lg bg-card-slate transition-all duration-150 shadow-md relative hover-card-elevate ${
+                className={`team-card text-left p-3 rounded-lg bg-card-slate transition-all duration-150 shadow-md relative hover-card-elevate flex flex-col ${
                   isSelected
                     ? 'border-2 border-accent-lime shadow-[0_0_14px_rgba(199,243,107,0.15)]'
                     : 'border border-border-slate hover:border-text-muted/80'
                 }`}
               >
-                <div className="flex items-center justify-between mb-2">
-                  <h3 className="font-headline text-xl font-bold uppercase tracking-tight text-text-warm">
+                <div className="relative w-full flex justify-center mb-2.5">
+                  <TeamLogo
+                    logoUrl={team.logoUrl}
+                    teamName={team.name}
+                    shortCode={team.shortCode}
+                    sizeClass="w-20 h-20 sm:w-24 sm:h-24"
+                    roundedClass="rounded-full"
+                    paddingClass="p-0"
+                    imageFit="cover"
+                    textClass="text-2xl"
+                    className="border-border-slate/90 bg-[#10151c] shadow-inner"
+                  />
+                  {isSelected && (
+                    <span
+                      title="Selected team"
+                      className="absolute top-1 right-1 w-2.5 h-2.5 rounded-full bg-accent-lime animate-pulse ring-2 ring-card-slate"
+                    ></span>
+                  )}
+                </div>
+                <div className="mb-2.5 min-w-0">
+                  <h3
+                    title={team.name}
+                    className="font-headline text-lg font-bold uppercase tracking-tight text-text-warm truncate"
+                  >
                     {team.name}
                   </h3>
-                  {isSelected && <span className="w-2 h-2 rounded-full bg-accent-lime animate-pulse"></span>}
-                </div>
-                <div className="mb-2.5 font-mono text-[11px] text-text-muted flex items-center gap-2">
-                  <CaptainAvatar
-                    photoUrl={team.captainPhotoUrl}
-                    name={team.captainName}
-                    sizeClass="w-7 h-7"
-                  />
-                  <span className="truncate">Capt: {team.captainName}</span>
+                  <div className="font-mono text-[11px] text-text-muted flex items-center gap-1.5 mt-0.5">
+                    <CaptainAvatar
+                      photoUrl={team.captainPhotoUrl}
+                      name={team.captainName}
+                      sizeClass="w-5 h-5"
+                    />
+                    <span className="truncate">Capt: {team.captainName}</span>
+                  </div>
                 </div>
                 <div className="space-y-1.5 font-mono text-xs">
                   <div className="flex justify-between text-text-muted">
@@ -353,18 +376,31 @@ export const TeamsSquads: React.FC = () => {
       <section className="bg-card-slate rounded-lg border border-border-slate overflow-hidden shadow-lg">
         {/* Squad Header Banner */}
         <div className="p-5 sm:p-6 border-b border-border-slate flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="font-headline text-2xl sm:text-3xl font-bold uppercase tracking-tight text-text-warm">
-                {selectedTeam.name}
-              </h2>
-              <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-accent-lime text-background uppercase shrink-0">
-                Active Selection
-              </span>
+          <div className="flex items-center gap-4 sm:gap-5 min-w-0">
+            <TeamLogo
+              logoUrl={selectedTeam.logoUrl}
+              teamName={selectedTeam.name}
+              shortCode={selectedTeam.shortCode}
+              sizeClass="w-24 h-24 sm:w-28 sm:h-28"
+              roundedClass="rounded-full"
+              paddingClass="p-0"
+              imageFit="cover"
+              textClass="text-3xl"
+              className="border-accent-lime/50 bg-[#10151c] shadow-lg"
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="font-headline text-2xl sm:text-3xl font-bold uppercase tracking-tight text-text-warm">
+                  {selectedTeam.name}
+                </h2>
+                <span className="px-2 py-0.5 rounded text-[11px] font-mono font-semibold bg-accent-lime text-background uppercase shrink-0">
+                  Active Selection
+                </span>
+              </div>
+              <p className="text-text-muted text-sm mt-0.5">
+                Captain: <span className="text-text-warm font-medium">{selectedTeam.captainName}</span> • Click any player row to view profile card &amp; bid log
+              </p>
             </div>
-            <p className="text-text-muted text-sm mt-0.5">
-              Captain: <span className="text-text-warm font-medium">{selectedTeam.captainName}</span> • Click any player row to view profile card &amp; bid log
-            </p>
           </div>
 
           {/* Selected Team Metrics + Add Retained Player Button on Right */}
@@ -423,7 +459,7 @@ export const TeamsSquads: React.FC = () => {
               {squadMembers.length === 0 ? (
                 <tr>
                   <td colSpan={4} className="py-8 text-center font-mono text-xs text-text-muted">
-                    No athletes currently assigned to this franchise squad in the active tournament session.
+                    No players currently assigned to this franchise squad in the active tournament session.
                   </td>
                 </tr>
               ) : (

@@ -12,8 +12,15 @@ import {
 } from '../lib/storageService';
 import { Modal } from '../components/Modal';
 import { PlayerPhotoField } from '../components/PlayerPhotoField';
+import { TeamLogo } from '../components/TeamLogo';
 import { sanitizeUserFacingError } from '../utils/errorMessages';
-import { validateSquadCompositionConfig } from '../utils/purseProtection';
+import {
+  validateSquadCompositionConfig,
+  checkPoolAAllocationFeasibility,
+} from '../utils/purseProtection';
+import { getResponsiveTeamGridClass } from '../utils/teamCardLayout';
+import type { DbTeam } from '../types/database';
+import { resolvePlayerPhotoUrl } from '../lib/storageService';
 
 function deriveTeamShortCode(teamName: string, fallback: string): string {
   const cleaned = teamName.trim();
@@ -96,6 +103,38 @@ export const AuctionSetup: React.FC = () => {
   const [editError, setEditError] = useState<string | null>(null);
   const [isSavingTeam, setIsSavingTeam] = useState(false);
 
+  // Add team & dynamic team management state
+  const [showAddTeamModal, setShowAddTeamModal] = useState(false);
+  const [newTeamName, setNewTeamName] = useState('');
+  const [newTeamShortCode, setNewTeamShortCode] = useState('');
+  const [newTeamCaptainName, setNewTeamCaptainName] = useState('');
+  const [newTeamCaptainRole, setNewTeamCaptainRole] = useState<PlayerRole>('Forward');
+  const [newTeamLogoFile, setNewTeamLogoFile] = useState<File | null>(null);
+  const [newTeamLogoPreview, setNewTeamLogoPreview] = useState<string | null>(null);
+  const [addTeamError, setAddTeamError] = useState<string | null>(null);
+  const [isCreatingTeam, setIsCreatingTeam] = useState(false);
+  const [uploadingLogoTeamId, setUploadingLogoTeamId] = useState<string | null>(null);
+  const [removingTeam, setRemovingTeam] = useState<Team | null>(null);
+  const [isRemovingTeam, setIsRemovingTeam] = useState(false);
+  const [inactiveTeams, setInactiveTeams] = useState<DbTeam[]>([]);
+  const [restoringTeamId, setRestoringTeamId] = useState<string | null>(null);
+
+  const loadInactiveTeams = () => {
+    if (!isAdmin) return;
+    teamService
+      .getTeams(true)
+      .then((all) => {
+        setInactiveTeams(all.filter((t) => t.is_active === false));
+      })
+      .catch(() => {
+        // Non-blocking if migration 019 has not been applied yet
+      });
+  };
+
+  useEffect(() => {
+    loadInactiveTeams();
+  }, [isAdmin, state.teams.length]);
+
   // Captain photograph upload & login provisioning state
   const [uploadingCaptainTeamId, setUploadingCaptainTeamId] = useState<string | null>(null);
   const [provisioningTeam, setProvisioningTeam] = useState<Team | null>(null);
@@ -138,6 +177,127 @@ export const AuctionSetup: React.FC = () => {
       showError(err, 'Failed to upload captain photograph.');
     } finally {
       setUploadingCaptainTeamId(null);
+    }
+  };
+
+  const handleTeamLogoUpload = async (team: Team, file: File) => {
+    const validationErr = validatePlayerPhotoFile(file);
+    if (validationErr) {
+      showError(validationErr);
+      return;
+    }
+    setUploadingLogoTeamId(team.id);
+    try {
+      await teamService.uploadTeamLogo(team.id, file);
+      await refreshData();
+      showSuccess(`Team logo updated for ${team.name}!`);
+    } catch (err: any) {
+      showError(err, 'Failed to upload team logo.');
+    } finally {
+      setUploadingLogoTeamId(null);
+    }
+  };
+
+  const handleTeamLogoRemove = async (team: Team) => {
+    setUploadingLogoTeamId(team.id);
+    try {
+      await teamService.removeTeamLogo(team.id);
+      await refreshData();
+      showSuccess(`Team logo removed for ${team.name}. Showing team initials fallback.`);
+    } catch (err: any) {
+      showError(err, 'Failed to remove team logo.');
+    } finally {
+      setUploadingLogoTeamId(null);
+    }
+  };
+
+  const handleCreateTeam = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = newTeamName.trim();
+    const trimmedCaptain = newTeamCaptainName.trim();
+    if (!trimmedName || !trimmedCaptain) {
+      setAddTeamError('Team name and captain name are required.');
+      return;
+    }
+    setIsCreatingTeam(true);
+    setAddTeamError(null);
+    try {
+      const res = await teamService.createTeam({
+        name: trimmedName,
+        shortCode: newTeamShortCode.trim() || undefined,
+        captainName: trimmedCaptain,
+        captainRole: newTeamCaptainRole,
+        accessToken: session?.accessToken,
+      });
+      if (!res.success || !res.team) {
+        setAddTeamError(res.error || 'Failed to add team.');
+        return;
+      }
+
+      const createdTeamId = res.team.team_id || res.team.id;
+      if (newTeamLogoFile && createdTeamId) {
+        await teamService.uploadTeamLogo(createdTeamId, newTeamLogoFile);
+      }
+
+      setShowAddTeamModal(false);
+      setNewTeamName('');
+      setNewTeamShortCode('');
+      setNewTeamCaptainName('');
+      setNewTeamCaptainRole('Forward');
+      setNewTeamLogoFile(null);
+      setNewTeamLogoPreview(null);
+      await refreshData();
+      loadInactiveTeams();
+      showSuccess(`Team "${trimmedName}" added to participating teams!`);
+    } catch (err: any) {
+      setAddTeamError(err.message || 'Failed to add team.');
+    } finally {
+      setIsCreatingTeam(false);
+    }
+  };
+
+  const handleConfirmRemoveTeam = async () => {
+    if (!removingTeam || isRemovingTeam) return;
+    setIsRemovingTeam(true);
+    try {
+      const res = await teamService.removeTeam(removingTeam.id, activeSession?.id || null);
+      if (!res.success) {
+        showError(res.error || 'Failed to remove team.');
+        setRemovingTeam(null);
+        return;
+      }
+      const action = res.result?.action;
+      await refreshData();
+      loadInactiveTeams();
+      showSuccess(
+        action === 'deactivated'
+          ? `"${removingTeam.name}" excluded from upcoming sessions. Historical records preserved.`
+          : `"${removingTeam.name}" removed.`
+      );
+      setRemovingTeam(null);
+    } catch (err: any) {
+      showError(err, 'Failed to remove team.');
+      setRemovingTeam(null);
+    } finally {
+      setIsRemovingTeam(false);
+    }
+  };
+
+  const handleRestoreTeam = async (team: DbTeam) => {
+    setRestoringTeamId(team.id);
+    try {
+      const res = await teamService.restoreTeam(team.id, activeSession?.id || null);
+      if (!res.success) {
+        showError(res.error || 'Failed to restore team.');
+        return;
+      }
+      await refreshData();
+      loadInactiveTeams();
+      showSuccess(`"${team.name}" restored to participating teams.`);
+    } catch (err: any) {
+      showError(err, 'Failed to restore team.');
+    } finally {
+      setRestoringTeamId(null);
     }
   };
 
@@ -197,6 +357,9 @@ export const AuctionSetup: React.FC = () => {
   const [minPoolBInput, setMinPoolBInput] = useState(
     String(displayedSquadComposition.minPoolBPlayers)
   );
+  const [exactPoolAInput, setExactPoolAInput] = useState<boolean>(
+    Boolean(displayedSquadComposition.exactPoolAAllocation)
+  );
   const [isSavingComposition, setIsSavingComposition] = useState(false);
 
   const showToast = (msg: string) => {
@@ -221,10 +384,12 @@ export const AuctionSetup: React.FC = () => {
         : String(displayedSquadComposition.minPoolAPlayers)
     );
     setMinPoolBInput(String(displayedSquadComposition.minPoolBPlayers));
+    setExactPoolAInput(Boolean(displayedSquadComposition.exactPoolAAllocation));
   }, [
     displayedSquadComposition.minSquadSize,
     displayedSquadComposition.minPoolAPlayers,
     displayedSquadComposition.minPoolBPlayers,
+    displayedSquadComposition.exactPoolAAllocation,
   ]);
 
   const handleSaveSquadComposition = async () => {
@@ -249,6 +414,7 @@ export const AuctionSetup: React.FC = () => {
       minSquadSize: Number(trimmedSquad),
       minPoolAPlayers: trimmedPoolA === '' ? null : Number(trimmedPoolA),
       minPoolBPlayers: Number(trimmedPoolB),
+      exactPoolAAllocation: trimmedPoolA === '' ? false : exactPoolAInput,
     };
 
     const validation = validateSquadCompositionConfig(parsedConfig);
@@ -710,24 +876,45 @@ export const AuctionSetup: React.FC = () => {
           </div>
         </div>
 
-        {/* SECTION A: FIVE-TEAM CONFIGURATION */}
+        {/* SECTION A: DYNAMIC TEAM CONFIGURATION */}
         <section className="flex flex-col gap-4">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
-            <div className="flex items-center gap-2">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="w-2.5 h-2.5 rounded-full bg-[#C7F36B]"></span>
               <h2 className="font-display text-2xl font-bold uppercase tracking-tight text-[#F4F5F0]">
                 Participating Teams
               </h2>
               <span className="font-mono text-xs text-[#8E98A5] bg-[#181E24] px-2 py-0.5 rounded border border-[#242B33]">
-                5 Teams
+                {state.teams.length} {state.teams.length === 1 ? 'Team' : 'Teams'}
               </span>
             </div>
-            <span className="text-xs font-mono text-[#8E98A5]">
-              Setup target: ₹ {setupInitialPurse.toLocaleString('en-IN')} per club (applies on session start)
-            </span>
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="text-xs font-mono text-[#8E98A5]">
+                Setup target: ₹ {setupInitialPurse.toLocaleString('en-IN')} per club
+              </span>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewTeamName('');
+                    setNewTeamShortCode('');
+                    setNewTeamCaptainName('');
+                    setNewTeamCaptainRole('Forward');
+                    setNewTeamLogoFile(null);
+                    setNewTeamLogoPreview(null);
+                    setAddTeamError(null);
+                    setShowAddTeamModal(true);
+                  }}
+                  className="px-3.5 py-1.5 rounded bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] text-xs font-mono font-bold uppercase flex items-center gap-1.5 transition-colors"
+                >
+                  <span className="material-symbols-outlined text-[16px]">add_circle</span>
+                  <span>Add Team</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3.5">
+          <div className={`grid ${getResponsiveTeamGridClass(state.teams.length)} gap-3.5`}>
             {state.teams.map((team, idx) => {
               const roleAbbr =
                 team.captainRole === 'Defender'
@@ -746,9 +933,9 @@ export const AuctionSetup: React.FC = () => {
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <span className="font-mono text-xs font-semibold text-[#8E98A5]">
-                        TEAM 0{idx + 1}
+                        TEAM {String(idx + 1).padStart(2, '0')}
                       </span>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1">
                         <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-[#101418] text-[#C7F36B] border border-[#343D48]">
                           {deriveTeamShortCode(team.name, team.shortCode)}
                         </span>
@@ -761,12 +948,76 @@ export const AuctionSetup: React.FC = () => {
                         >
                           <span className="material-symbols-outlined text-[15px]">edit</span>
                         </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => setRemovingTeam(team)}
+                            className="p-1 rounded bg-[#101418] hover:bg-red-500/15 hover:border-red-500/50 border border-[#343D48] text-[#8E98A5] hover:text-red-400 transition-colors"
+                            title={`Remove ${team.name}`}
+                            aria-label={`Remove ${team.name}`}
+                          >
+                            <span className="material-symbols-outlined text-[15px]">delete</span>
+                          </button>
+                        )}
                       </div>
                     </div>
-                    <h3 className="font-display text-xl font-bold uppercase text-[#F4F5F0] leading-tight">
-                      {team.name}
-                    </h3>
-                    <div className="mt-2.5 flex items-center gap-2.5 bg-[#181E24] px-2.5 py-2 rounded border border-[#343D48]/70">
+
+                    {/* Dedicated Team Logo & Identity */}
+                    <div className="flex items-center gap-3 mb-2">
+                      <TeamLogo
+                        logoUrl={team.logoUrl}
+                        teamName={team.name}
+                        shortCode={team.shortCode}
+                        sizeClass="w-12 h-12"
+                        textClass="text-xs"
+                      />
+                      <h3 className="font-display text-lg font-bold uppercase text-[#F4F5F0] leading-tight line-clamp-2">
+                        {team.name}
+                      </h3>
+                    </div>
+
+                    {/* Team Logo Upload / Replace / Remove Controls */}
+                    {isAdmin && (
+                      <div className="mb-2.5 flex items-center gap-1.5">
+                        <label
+                          className={`flex-1 px-2 py-1 rounded bg-[#101418] hover:bg-[#1E252D] border border-[#343D48] hover:border-[#C7F36B]/60 text-[10px] font-mono font-bold text-[#F4F5F0] hover:text-[#C7F36B] transition-colors flex items-center justify-center gap-1 cursor-pointer ${
+                            uploadingLogoTeamId === team.id ? 'opacity-50 pointer-events-none' : ''
+                          }`}
+                        >
+                          <span className="material-symbols-outlined text-[13px]">shield</span>
+                          <span>
+                            {uploadingLogoTeamId === team.id
+                              ? 'Saving...'
+                              : team.logoUrl
+                              ? 'Replace Logo'
+                              : 'Upload Logo'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (file) handleTeamLogoUpload(team, file);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+                        {team.logoUrl && (
+                          <button
+                            type="button"
+                            disabled={uploadingLogoTeamId === team.id}
+                            onClick={() => handleTeamLogoRemove(team)}
+                            title={`Remove logo for ${team.name}`}
+                            className="px-2 py-1 rounded bg-[#101418] hover:bg-red-500/15 border border-[#343D48] hover:border-red-500/50 text-[10px] font-mono font-bold text-[#8E98A5] hover:text-red-400 transition-colors disabled:opacity-50"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="mt-2 flex items-center gap-2.5 bg-[#181E24] px-2.5 py-2 rounded border border-[#343D48]/70">
                       {team.captainPhotoUrl ? (
                         <img
                           src={team.captainPhotoUrl}
@@ -844,6 +1095,51 @@ export const AuctionSetup: React.FC = () => {
               );
             })}
           </div>
+
+          {inactiveTeams.length > 0 && isAdmin && (
+            <div className="bg-[#181E24] border border-[#343D48] rounded-lg p-4 mt-1">
+              <div className="flex items-center justify-between mb-2.5">
+                <span className="font-mono text-xs uppercase font-bold text-[#8E98A5]">
+                  Excluded / Historical Teams ({inactiveTeams.length})
+                </span>
+                <span className="font-mono text-[11px] text-[#8E98A5]">
+                  Preserved for past session records; excluded from future auctions
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2.5">
+                {inactiveTeams.map((t) => (
+                  <div
+                    key={t.id}
+                    className="flex items-center gap-2.5 bg-[#101418] border border-[#343D48] rounded-lg px-3 py-2"
+                  >
+                    <TeamLogo
+                      logoUrl={resolvePlayerPhotoUrl(t.logo_path, null)}
+                      teamName={t.name}
+                      shortCode={t.short_code}
+                      sizeClass="w-8 h-8"
+                      textClass="text-[10px]"
+                    />
+                    <div className="leading-tight">
+                      <div className="font-display text-sm font-bold uppercase text-[#F4F5F0]">
+                        {t.name}
+                      </div>
+                      <div className="font-mono text-[10px] text-[#8E98A5]">
+                        Capt: {t.captain_name}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={restoringTeamId === t.id}
+                      onClick={() => handleRestoreTeam(t)}
+                      className="ml-1 px-2.5 py-1 rounded bg-[#242B33] hover:bg-[#2E3742] border border-[#343D48] hover:border-[#C7F36B]/60 text-[10px] font-mono font-bold uppercase text-[#C7F36B] transition-colors disabled:opacity-50"
+                    >
+                      {restoringTeamId === t.id ? '...' : 'Restore'}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
 
         {/* SECTION B: POOL & BASE PRICE CONFIGURATION */}
@@ -1076,7 +1372,7 @@ export const AuctionSetup: React.FC = () => {
                   className="font-mono text-[11px] text-[#8E98A5] uppercase"
                   htmlFor="min-pool-a-players"
                 >
-                  Pool A Minimum
+                  {exactPoolAInput ? 'Exact Pool A' : 'Pool A Minimum'}
                 </label>
                 <input
                   id="min-pool-a-players"
@@ -1090,6 +1386,31 @@ export const AuctionSetup: React.FC = () => {
                   className="w-24 bg-[#101418] px-3 py-1.5 rounded border border-[#343D48] focus:border-[#C7F36B] font-mono text-base font-bold text-[#F4F5F0] placeholder-[#525D6A] text-right focus:outline-none disabled:opacity-60"
                 />
               </div>
+              <label className="flex items-center gap-2 text-[11px] font-mono text-[#F4F5F0] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={isSavingComposition || minPoolAInput.trim() === ''}
+                  checked={exactPoolAInput && minPoolAInput.trim() !== ''}
+                  onChange={(e) => setExactPoolAInput(e.target.checked)}
+                  className="accent-[#C7F36B] w-3.5 h-3.5"
+                />
+                <span>Enforce exact Pool A allocation (cap per team)</span>
+              </label>
+              {(() => {
+                const parsedA = minPoolAInput.trim() === '' ? null : Number(minPoolAInput.trim());
+                const feas = checkPoolAAllocationFeasibility({
+                  exactPoolAAllocation: exactPoolAInput && parsedA !== null,
+                  requiredPoolAPerTeam: parsedA !== null && Number.isInteger(parsedA) ? parsedA : null,
+                  teamCount: state.teams.length,
+                  totalPoolAPlayers: poolACount,
+                });
+                if (feas.feasible || !feas.message) return null;
+                return (
+                  <p className="text-[11px] font-mono text-amber-400 bg-amber-500/10 border border-amber-500/30 rounded px-2.5 py-1.5 leading-snug">
+                    {feas.message}
+                  </p>
+                );
+              })()}
             </div>
 
             {/* Minimum Players from Pool B */}
@@ -1302,7 +1623,7 @@ export const AuctionSetup: React.FC = () => {
             <div className="p-3 bg-[#181E24] border-t border-[#343D48] flex items-center justify-between text-xs font-mono text-[#8E98A5]">
               <span>
                 Showing {filteredPlayers.length} of {auctionablePlayers.length} registered
-                athletes
+                players
               </span>
               <span>
                 Pool A: {poolACount} • Pool B: {poolBCount}
@@ -1323,7 +1644,7 @@ export const AuctionSetup: React.FC = () => {
                   check_circle
                 </span>
                 <span className="font-medium text-[#F4F5F0]">
-                  5 Teams Configured{' '}
+                  {state.teams.length} {state.teams.length === 1 ? 'Team' : 'Teams'} Configured{' '}
                   <span className="text-[#8E98A5] text-xs font-mono">
                     (₹{setupInitialPurse.toLocaleString('en-IN')} purse configured)
                   </span>
@@ -1780,6 +2101,154 @@ export const AuctionSetup: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        )}
+      </Modal>
+
+      {/* ADD TEAM MODAL */}
+      <Modal
+        isOpen={showAddTeamModal}
+        onClose={() => !isCreatingTeam && setShowAddTeamModal(false)}
+        maxWidthClass="max-w-lg"
+        ariaLabel="Add New Team"
+        disableClose={isCreatingTeam}
+      >
+        <div className="p-6 overflow-y-auto custom-scrollbar">
+          <div className="flex items-center justify-between pb-3 border-b border-[#343D48] mb-4">
+            <h4 className="font-display text-2xl font-bold uppercase text-[#F4F5F0]">
+              Add Participating Team
+            </h4>
+          </div>
+          {addTeamError && (
+            <div className="mb-4 bg-red-500/10 border border-red-500/40 rounded-lg p-3 text-red-300 text-xs font-mono flex items-center gap-2">
+              <span className="material-symbols-outlined text-sm text-red-400">error</span>
+              <span>{addTeamError}</span>
+            </div>
+          )}
+          <form onSubmit={handleCreateTeam} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                  Team Name <span className="text-[#C7F36B]">*</span>
+                </label>
+                <input
+                  required
+                  type="text"
+                  value={newTeamName}
+                  onChange={(e) => setNewTeamName(e.target.value)}
+                  placeholder="e.g. Ongole Strikers"
+                  className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                  Short Code
+                </label>
+                <input
+                  type="text"
+                  maxLength={6}
+                  value={newTeamShortCode}
+                  onChange={(e) => setNewTeamShortCode(e.target.value.toUpperCase())}
+                  placeholder="OSL"
+                  className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none font-mono uppercase"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                  Captain Name <span className="text-[#C7F36B]">*</span>
+                </label>
+                <input
+                  required
+                  type="text"
+                  value={newTeamCaptainName}
+                  onChange={(e) => setNewTeamCaptainName(e.target.value)}
+                  placeholder="e.g. R. Kiran"
+                  className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-mono uppercase text-[#8E98A5] mb-1 font-semibold">
+                  Captain Position <span className="text-[#C7F36B]">*</span>
+                </label>
+                <select
+                  value={newTeamCaptainRole}
+                  onChange={(e) => setNewTeamCaptainRole(e.target.value as PlayerRole)}
+                  className="w-full bg-[#101418] text-sm text-[#F4F5F0] px-3.5 py-2.5 rounded-lg border border-[#343D48] focus:border-[#C7F36B] focus:outline-none"
+                >
+                  <option value="Forward">Forward</option>
+                  <option value="Midfielder">Midfielder</option>
+                  <option value="Defender">Defender</option>
+                  <option value="Goalkeeper">Goalkeeper</option>
+                </select>
+              </div>
+            </div>
+            <PlayerPhotoField
+              label="Team Logo (Optional, JPEG/PNG/WebP)"
+              variant="logo"
+              previewUrl={newTeamLogoPreview}
+              onSelectFile={(file, preview) => {
+                setNewTeamLogoFile(file);
+                setNewTeamLogoPreview(preview);
+              }}
+              disabled={isCreatingTeam}
+            />
+            <div className="flex items-center justify-end gap-3 pt-3 border-t border-[#343D48]">
+              <button
+                type="button"
+                disabled={isCreatingTeam}
+                onClick={() => setShowAddTeamModal(false)}
+                className="px-4 py-2 rounded-lg bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={isCreatingTeam}
+                className="px-5 py-2 rounded-lg bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] text-sm font-bold disabled:opacity-50"
+              >
+                {isCreatingTeam ? 'Adding...' : 'Add Team'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Modal>
+
+      {/* CONFIRM REMOVE TEAM MODAL */}
+      <Modal
+        isOpen={Boolean(removingTeam)}
+        onClose={() => !isRemovingTeam && setRemovingTeam(null)}
+        maxWidthClass="max-w-md"
+        ariaLabel="Remove Participating Team"
+        disableClose={isRemovingTeam}
+      >
+        {removingTeam && (
+          <div className="p-6">
+            <h4 className="font-display text-2xl font-bold uppercase text-red-300 mb-2">
+              Remove {removingTeam.name}?
+            </h4>
+            <p className="text-sm text-[#8E98A5] mb-5 leading-relaxed">
+              This will remove <strong className="text-[#F4F5F0]">{removingTeam.name}</strong> from upcoming auction participation. If the team has historical auction bids, squads, or accounts, its records will be safely preserved and excluded from future sessions. Removal is blocked if the team is currently in an active live/paused auction.
+            </p>
+            <div className="flex items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={isRemovingTeam}
+                onClick={() => setRemovingTeam(null)}
+                className="px-4 py-2 rounded bg-[#181E24] hover:bg-[#2E3742] text-[#F4F5F0] text-sm font-medium border border-[#343D48] disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={isRemovingTeam}
+                onClick={handleConfirmRemoveTeam}
+                className="px-5 py-2 rounded bg-red-600 hover:bg-red-500 text-white text-sm font-bold disabled:opacity-50"
+              >
+                {isRemovingTeam ? 'Removing...' : 'Confirm Remove'}
+              </button>
+            </div>
           </div>
         )}
       </Modal>

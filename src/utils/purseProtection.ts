@@ -1,9 +1,18 @@
 export type SquadPoolType = 'Pool A' | 'Pool B';
+export type ReserveAuctionStage =
+  | 'pool_a'
+  | 'pool_a_unsold'
+  | 'pool_b'
+  | 'pool_b_unsold'
+  | 'unsold_final'
+  | 'concluded';
 
 export interface SquadCompositionConfig {
   minSquadSize: number;
   minPoolAPlayers: number | null;
   minPoolBPlayers: number;
+  /** When true, teams must acquire at most (and exactly) `minPoolAPlayers` auctioned Pool A players. */
+  exactPoolAAllocation?: boolean;
 }
 
 export interface TeamSquadCounts {
@@ -12,11 +21,26 @@ export interface TeamSquadCounts {
   poolBCount: number;
 }
 
+export interface ReserveBreakdown {
+  remainingPoolASlots: number;
+  remainingPoolBSlots: number;
+  reservedPoolASlots: number;
+  reservedPoolBSlots: number;
+  poolAReserve: number;
+  poolBReserve: number;
+  totalReserve: number;
+  poolAReserveReleased: boolean;
+  poolBReserveReleased: boolean;
+  poolAAllocationComplete: boolean;
+}
+
 export interface BidEligibilityResult {
   isEligible: boolean;
   remainingAfterPurchase: number;
   projectedReservedPurse: number;
   projectedReserveQuantity: number;
+  poolAReserve: number;
+  poolBReserve: number;
   shortfall: number;
   reason: string | null;
 }
@@ -26,13 +50,6 @@ export interface SquadCompositionValidationResult {
   error: string | null;
 }
 
-/**
- * Validates squad composition rules:
- * - minSquadSize must be a positive integer (> 0)
- * - minPoolAPlayers must be null or a non-negative integer
- * - minPoolBPlayers must be a non-negative integer
- * - when minPoolAPlayers is provided, minPoolAPlayers + minPoolBPlayers <= minSquadSize
- */
 export function validateSquadCompositionConfig(
   config: SquadCompositionConfig
 ): SquadCompositionValidationResult {
@@ -60,6 +77,13 @@ export function validateSquadCompositionConfig(
     };
   }
 
+  if (config.exactPoolAAllocation && config.minPoolAPlayers === null) {
+    return {
+      valid: false,
+      error: 'Exact Pool A Allocation requires a configured Pool A player count.',
+    };
+  }
+
   if (
     config.minPoolAPlayers !== null &&
     config.minPoolAPlayers + config.minPoolBPlayers > config.minSquadSize
@@ -73,42 +97,144 @@ export function validateSquadCompositionConfig(
   return { valid: true, error: null };
 }
 
-/**
- * Calculates the required Pool B reserve quantity for a team's squad state.
- * Empty minPoolAPlayers disables the Pool A requirement completely.
- */
+export function checkPoolAAllocationFeasibility(params: {
+  exactPoolAAllocation?: boolean;
+  requiredPoolAPerTeam: number | null;
+  teamCount: number;
+  totalPoolAPlayers: number;
+}): { feasible: boolean; expectedTotal: number; message: string | null } {
+  const { exactPoolAAllocation, requiredPoolAPerTeam, teamCount, totalPoolAPlayers } = params;
+  if (!exactPoolAAllocation || requiredPoolAPerTeam === null) {
+    return { feasible: true, expectedTotal: 0, message: null };
+  }
+  if (teamCount <= 0) {
+    return {
+      feasible: false,
+      expectedTotal: 0,
+      message: 'Add participating teams to verify Pool A exact allocation feasibility.',
+    };
+  }
+  const expectedTotal = teamCount * requiredPoolAPerTeam;
+  if (totalPoolAPlayers !== expectedTotal) {
+    return {
+      feasible: false,
+      expectedTotal,
+      message: `Infeasible exact Pool A allocation: ${teamCount} teams × ${requiredPoolAPerTeam} per team requires ${expectedTotal} Pool A players, but ${totalPoolAPlayers} are available.`,
+    };
+  }
+  return { feasible: true, expectedTotal, message: null };
+}
+
 export function calculatePoolBReserveQuantity(
   config: SquadCompositionConfig,
   counts: TeamSquadCounts
 ): number {
-  const rs = Math.max(0, config.minSquadSize - counts.totalSquadSize);
-  const rb = Math.max(0, config.minPoolBPlayers - counts.poolBCount);
-
-  if (config.minPoolAPlayers !== null) {
-    const ra = Math.max(0, config.minPoolAPlayers - counts.poolACount);
-    return Math.max(rb, rs - ra, 0);
-  }
-
-  return rb;
+  return Math.max(0, config.minPoolBPlayers - counts.poolBCount);
 }
 
 /**
- * Calculates the minimum purse amount a team must retain for remaining Pool B requirements.
+ * Single authoritative phase-aware combined Pool A + Pool B reserve calculation.
+ *
+ * Lifecycle:
+ * - `pool_a` / `pool_a_unsold`: Pool A & Pool B reserves are BOTH active.
+ *   Only when `activeLotPool === 'Pool A'` is 1 slot excluded from Pool A.
+ * - `pool_b` / `pool_b_unsold`: Pool A auction (+ unsold round) is officially
+ *   complete, so Pool A reserve is RELEASED (₹0). Pool B reserve stays active
+ *   and excludes 1 slot only when `activeLotPool === 'Pool B'`.
+ * - `unsold_final` / `concluded`: Both pool auctions are complete -> both ₹0.
  */
+export function calculateReserveBreakdown(params: {
+  config: SquadCompositionConfig;
+  counts: TeamSquadCounts;
+  poolABasePrice?: number;
+  poolBBasePrice?: number;
+  activeLotPool?: SquadPoolType | null;
+  sessionStage?: ReserveAuctionStage | null;
+}): ReserveBreakdown {
+  const {
+    config,
+    counts,
+    poolABasePrice = 0,
+    poolBBasePrice = 0,
+    activeLotPool = null,
+    sessionStage = null,
+  } = params;
+
+  const remainingPoolASlots =
+    config.minPoolAPlayers !== null
+      ? Math.max(0, config.minPoolAPlayers - counts.poolACount)
+      : 0;
+  const remainingPoolBSlots = Math.max(0, config.minPoolBPlayers - counts.poolBCount);
+
+  let reservedPoolASlots = 0;
+  let reservedPoolBSlots = 0;
+  let poolAReserveReleased = false;
+  let poolBReserveReleased = false;
+
+  if (sessionStage === 'unsold_final' || sessionStage === 'concluded') {
+    reservedPoolASlots = 0;
+    reservedPoolBSlots = 0;
+    poolAReserveReleased = true;
+    poolBReserveReleased = true;
+  } else if (sessionStage === 'pool_b' || sessionStage === 'pool_b_unsold') {
+    // Pool A & its unsold round are complete -> release Pool A reserve completely
+    reservedPoolASlots = 0;
+    poolAReserveReleased = true;
+    reservedPoolBSlots =
+      activeLotPool === 'Pool B' ? Math.max(0, remainingPoolBSlots - 1) : remainingPoolBSlots;
+  } else {
+    // `pool_a`, `pool_a_unsold`, or unspecified (legacy callers)
+    reservedPoolASlots =
+      activeLotPool === 'Pool A' ? Math.max(0, remainingPoolASlots - 1) : remainingPoolASlots;
+    reservedPoolBSlots =
+      activeLotPool === 'Pool B' ? Math.max(0, remainingPoolBSlots - 1) : remainingPoolBSlots;
+  }
+
+  const safePoolABase = Number.isFinite(poolABasePrice) && poolABasePrice > 0 ? poolABasePrice : 0;
+  const safePoolBBase = Number.isFinite(poolBBasePrice) && poolBBasePrice > 0 ? poolBBasePrice : 0;
+
+  const poolAReserve = reservedPoolASlots * safePoolABase;
+  const poolBReserve = reservedPoolBSlots * safePoolBBase;
+  const totalReserve = poolAReserve + poolBReserve;
+
+  const poolAAllocationComplete = Boolean(
+    config.exactPoolAAllocation &&
+      config.minPoolAPlayers !== null &&
+      counts.poolACount >= config.minPoolAPlayers
+  );
+
+  return {
+    remainingPoolASlots,
+    remainingPoolBSlots,
+    reservedPoolASlots,
+    reservedPoolBSlots,
+    poolAReserve,
+    poolBReserve,
+    totalReserve,
+    poolAReserveReleased,
+    poolBReserveReleased,
+    poolAAllocationComplete,
+  };
+}
+
 export function calculateReservedPurse(
   config: SquadCompositionConfig,
   counts: TeamSquadCounts,
-  poolBBasePrice: number
+  poolBBasePrice: number,
+  poolABasePrice: number = 0,
+  activeLotPool: SquadPoolType | null = null,
+  sessionStage: ReserveAuctionStage | null = null
 ): number {
-  const qty = calculatePoolBReserveQuantity(config, counts);
-  const safeBasePrice = Number.isFinite(poolBBasePrice) && poolBBasePrice > 0 ? poolBBasePrice : 0;
-  return qty * safeBasePrice;
+  return calculateReserveBreakdown({
+    config,
+    counts,
+    poolABasePrice,
+    poolBBasePrice,
+    activeLotPool,
+    sessionStage,
+  }).totalReserve;
 }
 
-/**
- * Evaluates whether a team is financially eligible to place a proposed bid on a player
- * from the given pool, using projected squad counts after acquiring the player.
- */
 export function evaluateBidEligibility(params: {
   remainingPurse: number;
   proposedBid: number;
@@ -116,18 +242,45 @@ export function evaluateBidEligibility(params: {
   config: SquadCompositionConfig;
   counts: TeamSquadCounts;
   poolBBasePrice: number;
+  poolABasePrice?: number;
+  sessionStage?: ReserveAuctionStage | null;
 }): BidEligibilityResult {
-  const { remainingPurse, proposedBid, playerPool, config, counts, poolBBasePrice } = params;
+  const {
+    remainingPurse,
+    proposedBid,
+    playerPool,
+    config,
+    counts,
+    poolBBasePrice,
+    poolABasePrice = 0,
+    sessionStage = null,
+  } = params;
 
-  const projectedCounts: TeamSquadCounts = {
-    totalSquadSize: counts.totalSquadSize + 1,
-    poolACount: counts.poolACount + (playerPool === 'Pool A' ? 1 : 0),
-    poolBCount: counts.poolBCount + (playerPool === 'Pool B' ? 1 : 0),
-  };
+  const breakdown = calculateReserveBreakdown({
+    config,
+    counts,
+    poolABasePrice,
+    poolBBasePrice,
+    activeLotPool: playerPool,
+    sessionStage,
+  });
 
-  const projectedReserveQuantity = calculatePoolBReserveQuantity(config, projectedCounts);
-  const projectedReservedPurse = calculateReservedPurse(config, projectedCounts, poolBBasePrice);
+  const projectedReserveQuantity = breakdown.reservedPoolASlots + breakdown.reservedPoolBSlots;
+  const projectedReservedPurse = breakdown.totalReserve;
   const remainingAfterPurchase = remainingPurse - proposedBid;
+
+  if (playerPool === 'Pool A' && breakdown.poolAAllocationComplete && config.minPoolAPlayers !== null) {
+    return {
+      isEligible: false,
+      remainingAfterPurchase,
+      projectedReservedPurse,
+      projectedReserveQuantity,
+      poolAReserve: breakdown.poolAReserve,
+      poolBReserve: breakdown.poolBReserve,
+      shortfall: 0,
+      reason: `Pool A allocation complete: ${counts.poolACount}/${config.minPoolAPlayers} players.`,
+    };
+  }
 
   if (!Number.isFinite(proposedBid) || proposedBid <= 0) {
     return {
@@ -135,6 +288,8 @@ export function evaluateBidEligibility(params: {
       remainingAfterPurchase,
       projectedReservedPurse,
       projectedReserveQuantity,
+      poolAReserve: breakdown.poolAReserve,
+      poolBReserve: breakdown.poolBReserve,
       shortfall: 0,
       reason: 'Proposed bid must be a positive amount.',
     };
@@ -147,6 +302,8 @@ export function evaluateBidEligibility(params: {
       remainingAfterPurchase,
       projectedReservedPurse,
       projectedReserveQuantity,
+      poolAReserve: breakdown.poolAReserve,
+      poolBReserve: breakdown.poolBReserve,
       shortfall,
       reason: `Insufficient purse: ₹${remainingPurse.toLocaleString('en-IN')} available for ₹${proposedBid.toLocaleString('en-IN')} bid.`,
     };
@@ -154,13 +311,23 @@ export function evaluateBidEligibility(params: {
 
   if (remainingAfterPurchase < projectedReservedPurse) {
     const shortfall = projectedReservedPurse - remainingAfterPurchase;
+    const parts: string[] = [];
+    if (breakdown.poolAReserve > 0) {
+      parts.push(`Pool A ₹${breakdown.poolAReserve.toLocaleString('en-IN')}`);
+    }
+    if (breakdown.poolBReserve > 0) {
+      parts.push(`Pool B ₹${breakdown.poolBReserve.toLocaleString('en-IN')}`);
+    }
+    const detail = parts.length > 0 ? ` (${parts.join(' + ')})` : '';
     return {
       isEligible: false,
       remainingAfterPurchase,
       projectedReservedPurse,
       projectedReserveQuantity,
+      poolAReserve: breakdown.poolAReserve,
+      poolBReserve: breakdown.poolBReserve,
       shortfall,
-      reason: `Purse protection: leaves ₹${remainingAfterPurchase.toLocaleString('en-IN')}, below required ₹${projectedReservedPurse.toLocaleString('en-IN')} reserve (${projectedReserveQuantity} Pool B).`,
+      reason: `Purse protection: leaves ₹${remainingAfterPurchase.toLocaleString('en-IN')}, below required ₹${projectedReservedPurse.toLocaleString('en-IN')} reserve${detail}.`,
     };
   }
 
@@ -169,15 +336,13 @@ export function evaluateBidEligibility(params: {
     remainingAfterPurchase,
     projectedReservedPurse,
     projectedReserveQuantity,
+    poolAReserve: breakdown.poolAReserve,
+    poolBReserve: breakdown.poolBReserve,
     shortfall: 0,
     reason: null,
   };
 }
 
-/**
- * Computes current squad counts for a team from session squad members.
- * Captains and retained players contribute to totalSquadSize only, never to poolACount or poolBCount.
- */
 export function computeTeamSquadCounts(
   teamId: string,
   squadPlayers: Array<{

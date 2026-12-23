@@ -6,9 +6,11 @@ import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils
 import { resolvePlayerPhotoUrl } from '../lib/storageService';
 import { Modal } from '../components/Modal';
 import { PlayerDossierModal } from '../components/PlayerDossierModal';
+import { TeamLogo } from '../components/TeamLogo';
 import { AuctionHistoryItem } from '../types';
+import { getTeamCardLayout } from '../utils/teamCardLayout';
 import {
-  calculateReservedPurse,
+  calculateReserveBreakdown,
   computeTeamSquadCounts,
   evaluateBidEligibility,
 } from '../utils/purseProtection';
@@ -53,7 +55,7 @@ export const LiveAuctionRoom: React.FC = () => {
         roleDetail: activeLot.player.roleDetail || `${activeLot.player.role}`,
         pool: activeLot.player.pool,
         basePrice: activeLot.basePrice,
-        dept: activeLot.player.dept || 'OSL Athlete',
+        dept: activeLot.player.dept || 'OSL Player',
         photoUrl: resolvePlayerPhotoUrl(activeLot.player.photoPath, activeLot.player.photoUrl),
         status: 'available' as const,
         isCaptain: false,
@@ -135,6 +137,8 @@ export const LiveAuctionRoom: React.FC = () => {
       config: squadComposition,
       counts,
       poolBBasePrice: state.poolBBasePrice,
+      poolABasePrice: state.poolABasePrice,
+      sessionStage: activeSession?.active_stage || 'pool_a',
     });
 
     if (!eligibility.isEligible) {
@@ -583,7 +587,7 @@ export const LiveAuctionRoom: React.FC = () => {
                       <span className="font-mono text-xs uppercase tracking-wider text-lime-accent font-semibold">
                         {state.activePool === 'Unsold'
                           ? 'Final Unsold Clearance'
-                          : `Candidate Athlete • ${currentLot.pool}`}
+                          : `Candidate Player • ${currentLot.pool}`}
                       </span>
                       {currentLot.dept && (
                         <span className="font-mono text-xs text-text-muted px-2 py-0.5 rounded bg-surface-dark border border-border-subtle">
@@ -692,7 +696,7 @@ export const LiveAuctionRoom: React.FC = () => {
                 {isDrawing ? (
                   <>
                     <span className="material-symbols-outlined text-2xl animate-spin">progress_activity</span>
-                    <span>Drawing Next Athlete...</span>
+                    <span>Drawing Next Player...</span>
                   </>
                 ) : (
                   <>
@@ -744,188 +748,278 @@ export const LiveAuctionRoom: React.FC = () => {
                 </span>
               </div>
 
-              {/* 4a. 5-Team Selector with Inline +₹500 / +₹1,000 Bid Buttons & Purse Protection */}
+              {/* 4a. Compact Rectangular Team Cards with Exact Centered Arrangements */}
               <div className="mt-4">
-                <label className="block font-mono text-xs uppercase font-semibold text-text-muted mb-2">
-                  Select Bidding Team &amp; Quick Bid:
-                </label>
-                <div className="grid grid-cols-1 gap-2.5">
-                  {state.teams.map((team) => {
-                    const isSelected = state.selectedBiddingTeam === team.name;
-                    const isLeading = state.leadingTeam === team.name;
-                    const counts = computeTeamSquadCounts(team.id, state.squadPlayers);
-                    const currentReserve = calculateReservedPurse(
-                      squadComposition,
-                      counts,
-                      state.poolBBasePrice
-                    );
-
-                    const bid500Amount = currentLot ? state.currentBid + 500 : 0;
-                    const bid1000Amount = currentLot ? state.currentBid + 1000 : 0;
-
-                    const elig500 = currentLot
-                      ? evaluateBidEligibility({
-                          remainingPurse: team.remainingPurse,
-                          proposedBid: bid500Amount,
-                          playerPool: currentLot.pool,
-                          config: squadComposition,
-                          counts,
-                          poolBBasePrice: state.poolBBasePrice,
-                        })
-                      : null;
-
-                    const elig1000 = currentLot
-                      ? evaluateBidEligibility({
-                          remainingPurse: team.remainingPurse,
-                          proposedBid: bid1000Amount,
-                          playerPool: currentLot.pool,
-                          config: squadComposition,
-                          counts,
-                          poolBBasePrice: state.poolBBasePrice,
-                        })
-                      : null;
-
-                    const disable500 =
-                      !currentLot ||
-                      isSubmittingBid ||
-                      isUndoingBid ||
-                      isSessionPausedOrDone ||
-                      !elig500?.isEligible;
-
-                    const disable1000 =
-                      !currentLot ||
-                      isSubmittingBid ||
-                      isUndoingBid ||
-                      isSessionPausedOrDone ||
-                      !elig1000?.isEligible;
-
-                    const ineligibilityExplanation =
-                      currentLot && elig500 && !elig500.isEligible
-                        ? elig500.reason
-                        : currentLot && elig1000 && !elig1000.isEligible
-                        ? `+₹1,000 unavailable: ${elig1000.reason}`
-                        : null;
-
-                    return (
-                      <div
-                        key={team.id}
-                        role="button"
-                        tabIndex={0}
-                        onClick={() =>
-                          dispatch({ type: 'SELECT_BIDDING_TEAM', payload: team.name })
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            dispatch({ type: 'SELECT_BIDDING_TEAM', payload: team.name });
-                          }
-                        }}
-                        className={`team-opt w-full text-left p-3 rounded-lg bg-surface-dark flex flex-col gap-2 transition-colors cursor-pointer ${
-                          isSelected
-                            ? 'border-2 border-lime-accent'
-                            : isLeading
-                            ? 'border border-lime-accent/60'
-                            : 'border border-border-subtle hover:border-lime-accent/50'
-                        } ${currentLot && elig500 && !elig500.isEligible ? 'opacity-80' : ''}`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            {team.captainPhotoUrl ? (
-                              <img
-                                src={team.captainPhotoUrl}
-                                alt={team.captainName}
-                                className="w-9 h-9 rounded-full object-cover object-top border border-lime-accent/40 bg-surface-card shrink-0"
-                              />
-                            ) : (
-                              <div className="w-9 h-9 rounded-full bg-surface-card border border-border-subtle flex items-center justify-center font-heading text-xs font-bold text-lime-accent shrink-0">
-                                {team.captainName.slice(0, 2).toUpperCase()}
-                              </div>
-                            )}
-                            <div className="flex flex-col min-w-0">
-                              <div className="flex items-center gap-2 flex-wrap">
-                              <span
-                                className={`font-heading text-lg font-bold uppercase ${
-                                  isSelected ? 'text-lime-accent' : 'text-text-warm'
-                                }`}
-                              >
-                                {team.name}
-                              </span>
-                              <span className="text-[11px] font-mono font-bold text-text-warm bg-surface-card px-1.5 py-0.5 rounded border border-border-subtle">
-                                {team.captainName} (C)
-                              </span>
-                              {isLeading && (
-                                <span className="text-[10px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-lime-accent/20 text-lime-accent border border-lime-accent/40">
-                                  Leading
-                                </span>
-                              )}
-                            </div>
-                            <div className="flex flex-wrap items-center gap-3 mt-1 font-mono text-[11px] text-text-muted">
-                              <span>
-                                Purse:{' '}
-                                <strong className="text-lime-accent">
-                                  ₹{team.remainingPurse.toLocaleString('en-IN')}
-                                </strong>
-                              </span>
-                              <span>
-                                Squad: <strong className="text-text-warm">{team.squadCount}</strong>
-                              </span>
-                              {currentReserve > 0 && (
-                                <span>
-                                  Reserve:{' '}
-                                  <strong className="text-amber-accent">
-                                    ₹{currentReserve.toLocaleString('en-IN')}
-                                  </strong>
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          </div>
-
-                          <div
-                            className="flex items-center gap-2 shrink-0"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <button
-                              type="button"
-                              disabled={disable500}
-                              title={
-                                elig500 && !elig500.isEligible
-                                  ? elig500.reason || 'Financially ineligible'
-                                  : `Place ₹${bid500Amount.toLocaleString('en-IN')} bid for ${team.name}`
-                              }
-                              onClick={() => submitTeamBid(team.id, team.name, bid500Amount)}
-                              className="px-3 py-1.5 rounded bg-lime-accent hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-xs font-bold transition-colors border border-transparent disabled:border-border-subtle"
-                            >
-                              +₹500
-                            </button>
-                            <button
-                              type="button"
-                              disabled={disable1000}
-                              title={
-                                elig1000 && !elig1000.isEligible
-                                  ? elig1000.reason || 'Financially ineligible'
-                                  : `Place ₹${bid1000Amount.toLocaleString('en-IN')} bid for ${team.name}`
-                              }
-                              onClick={() => submitTeamBid(team.id, team.name, bid1000Amount)}
-                              className="px-3 py-1.5 rounded bg-lime-accent/90 hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-xs font-bold transition-colors border border-transparent disabled:border-border-subtle"
-                            >
-                              +₹1,000
-                            </button>
-                          </div>
-                        </div>
-
-                        {ineligibilityExplanation && (
-                          <div className="text-[11px] font-mono text-amber-accent flex items-center gap-1.5 pt-1 border-t border-border-subtle/50">
-                            <span className="material-symbols-outlined text-[14px] shrink-0">
-                              shield
-                            </span>
-                            <span>{ineligibilityExplanation}</span>
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
+                <div className="flex items-center justify-between mb-2">
+                  <label className="block font-mono text-xs uppercase font-semibold text-text-muted">
+                    Select Bidding Team &amp; Quick Bid ({state.teams.length}):
+                  </label>
                 </div>
+                {(() => {
+                  const layout = getTeamCardLayout(state.teams);
+                  const gapPx = 10; // matches gap-2.5
+                  return (
+                    <div className="flex flex-col gap-2.5">
+                      {layout.rows.map((row) => {
+                        const cardWidthStyle = `calc((100% - ${(row.columnsPerRow - 1) * gapPx}px) / ${row.columnsPerRow})`;
+                        return (
+                          <div
+                            key={row.rowIndex}
+                            className="flex flex-wrap sm:flex-nowrap justify-center gap-2.5 w-full"
+                          >
+                            {row.items.map((team) => {
+                              const isSelected = state.selectedBiddingTeam === team.name;
+                              const isLeading = state.leadingTeam === team.name;
+                              const counts = computeTeamSquadCounts(team.id, state.squadPlayers);
+                              const breakdown = calculateReserveBreakdown({
+                                config: squadComposition,
+                                counts,
+                                poolABasePrice: state.poolABasePrice,
+                                poolBBasePrice: state.poolBBasePrice,
+                                activeLotPool: currentLot?.pool ?? null,
+                                sessionStage: activeStage,
+                              });
+                              const currentReserve = breakdown.totalReserve;
+                              const reserveTooltip = [
+                                `Total Reserve: ₹${breakdown.totalReserve.toLocaleString('en-IN')}`,
+                                breakdown.poolAReserveReleased
+                                  ? 'Pool A Reserve: ₹0 (Released — Pool A complete)'
+                                  : squadComposition.minPoolAPlayers !== null
+                                  ? `Pool A (${breakdown.reservedPoolASlots} other slot${breakdown.reservedPoolASlots === 1 ? '' : 's'} × ₹${state.poolABasePrice.toLocaleString('en-IN')}): ₹${breakdown.poolAReserve.toLocaleString('en-IN')}`
+                                  : 'Pool A Reserve: disabled',
+                                breakdown.poolBReserveReleased
+                                  ? 'Pool B Reserve: ₹0 (Released — Pool B complete)'
+                                  : `Pool B (${breakdown.reservedPoolBSlots} other slot${breakdown.reservedPoolBSlots === 1 ? '' : 's'} × ₹${state.poolBBasePrice.toLocaleString('en-IN')}): ₹${breakdown.poolBReserve.toLocaleString('en-IN')}`,
+                              ].join(' | ');
+
+                              const bid500Amount = currentLot ? state.currentBid + 500 : 0;
+                              const bid1000Amount = currentLot ? state.currentBid + 1000 : 0;
+
+                              const elig500 = currentLot
+                                ? evaluateBidEligibility({
+                                    remainingPurse: team.remainingPurse,
+                                    proposedBid: bid500Amount,
+                                    playerPool: currentLot.pool,
+                                    config: squadComposition,
+                                    counts,
+                                    poolBBasePrice: state.poolBBasePrice,
+                                    poolABasePrice: state.poolABasePrice,
+                                    sessionStage: activeStage,
+                                  })
+                                : null;
+
+                              const elig1000 = currentLot
+                                ? evaluateBidEligibility({
+                                    remainingPurse: team.remainingPurse,
+                                    proposedBid: bid1000Amount,
+                                    playerPool: currentLot.pool,
+                                    config: squadComposition,
+                                    counts,
+                                    poolBBasePrice: state.poolBBasePrice,
+                                    poolABasePrice: state.poolABasePrice,
+                                    sessionStage: activeStage,
+                                  })
+                                : null;
+
+                              const disable500 =
+                                !currentLot ||
+                                isSubmittingBid ||
+                                isUndoingBid ||
+                                isSessionPausedOrDone ||
+                                !elig500?.isEligible;
+
+                              const disable1000 =
+                                !currentLot ||
+                                isSubmittingBid ||
+                                isUndoingBid ||
+                                isSessionPausedOrDone ||
+                                !elig1000?.isEligible;
+
+                              const isIneligible = Boolean(currentLot && elig500 && !elig500.isEligible);
+                              const ineligibilityExplanation = isIneligible
+                                ? elig500?.reason
+                                : currentLot && elig1000 && !elig1000.isEligible
+                                ? `+₹1,000 blocked: ${elig1000.reason}`
+                                : null;
+
+                              return (
+                                <div
+                                  key={team.id}
+                                  role="button"
+                                  tabIndex={0}
+                                  style={{ '--team-card-w': cardWidthStyle } as React.CSSProperties}
+                                  onClick={() =>
+                                    dispatch({ type: 'SELECT_BIDDING_TEAM', payload: team.name })
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                      e.preventDefault();
+                                      dispatch({ type: 'SELECT_BIDDING_TEAM', payload: team.name });
+                                    }
+                                  }}
+                                  className={`team-opt w-full sm:w-[var(--team-card-w)] shrink-0 text-left p-2 rounded-lg bg-surface-dark flex flex-col justify-between gap-1.5 transition-all cursor-pointer select-none ${
+                                    isSelected && isLeading
+                                      ? 'border-2 border-lime-accent ring-1 ring-lime-accent/50 shadow-[0_0_12px_rgba(199,243,107,0.22)]'
+                                      : isSelected
+                                      ? 'border-2 border-lime-accent shadow-[0_0_10px_rgba(199,243,107,0.12)]'
+                                      : isLeading
+                                      ? 'border-2 border-amber-accent/80 shadow-[0_0_10px_rgba(245,158,11,0.15)]'
+                                      : 'border border-border-subtle hover:border-lime-accent/50'
+                                  } ${isIneligible ? 'opacity-75' : ''}`}
+                                >
+                                  {/* Status badges row */}
+                                  <div className="flex items-center justify-between gap-1 min-h-[16px]">
+                                    <div className="flex items-center gap-1 flex-wrap">
+                                      {isSelected && (
+                                        <span className="text-[9px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-lime-accent text-surface leading-none">
+                                          Selected
+                                        </span>
+                                      )}
+                                      {isLeading && (
+                                        <span className="text-[9px] font-mono font-bold uppercase px-1.5 py-0.5 rounded bg-amber-accent/20 text-amber-accent border border-amber-accent/50 leading-none">
+                                          Leading
+                                        </span>
+                                      )}
+                                      {!isSelected && !isLeading && (
+                                        <span className="text-[9px] font-mono uppercase text-text-muted/60 leading-none">
+                                          {team.shortCode}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="text-[10px] font-mono text-text-muted shrink-0">
+                                      SQ <strong className="text-text-warm">{team.squadCount}</strong>
+                                    </span>
+                                  </div>
+
+                                  {/* Prominent Centered Circular Team Logo + Compact Name & Captain */}
+                                  <div className="flex flex-col items-center text-center gap-1.5">
+                                    <TeamLogo
+                                      logoUrl={team.logoUrl}
+                                      teamName={team.name}
+                                      shortCode={team.shortCode}
+                                      sizeClass="w-24 h-24 sm:w-[104px] sm:h-[104px]"
+                                      roundedClass="rounded-full"
+                                      paddingClass="p-0"
+                                      imageFit="cover"
+                                      textClass="text-2xl"
+                                      className="mx-auto border-border-subtle/90 bg-[#0d1116] shadow-inner"
+                                    />
+                                    <div className="w-full min-w-0">
+                                      <div
+                                        title={team.name}
+                                        className={`font-heading text-sm font-bold uppercase leading-tight truncate ${
+                                          isSelected ? 'text-lime-accent' : 'text-text-warm'
+                                        }`}
+                                      >
+                                        {team.name}
+                                      </div>
+                                      <div
+                                        title={`${team.captainName} (C)`}
+                                        className="font-mono text-[10px] text-text-muted truncate"
+                                      >
+                                        C: {team.captainName}
+                                      </div>
+                                      {(squadComposition.minPoolAPlayers !== null || squadComposition.minPoolBPlayers > 0) && (
+                                        <div className="font-mono text-[9px] text-text-muted/85 flex items-center justify-center gap-2 mt-0.5">
+                                          {squadComposition.minPoolAPlayers !== null && (
+                                            <span className={breakdown.poolAAllocationComplete ? 'text-amber-accent font-bold' : ''}>
+                                              A:{counts.poolACount}/{squadComposition.minPoolAPlayers}
+                                            </span>
+                                          )}
+                                          {squadComposition.minPoolBPlayers > 0 && (
+                                            <span>
+                                              B:{counts.poolBCount}/{squadComposition.minPoolBPlayers}
+                                            </span>
+                                          )}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </div>
+
+                                  {/* Purse & Pool-wise Reserve Breakdown */}
+                                  <div
+                                    title={reserveTooltip}
+                                    className="pt-1 border-t border-border-subtle/60 flex flex-col gap-0.5 font-mono text-[10px]"
+                                  >
+                                    <div className="flex items-center justify-between gap-1">
+                                      <div className="min-w-0">
+                                        <span className="text-text-muted block leading-none text-[9px] uppercase">Purse</span>
+                                        <strong className="text-lime-accent text-[11px] leading-tight block truncate">
+                                          ₹{team.remainingPurse.toLocaleString('en-IN')}
+                                        </strong>
+                                      </div>
+                                      <div className="text-right min-w-0">
+                                        <span className="text-text-muted block leading-none text-[9px] uppercase">Reserve</span>
+                                        <strong
+                                          className={`text-[11px] leading-tight block truncate ${
+                                            currentReserve > 0 ? 'text-amber-accent' : 'text-text-muted'
+                                          }`}
+                                        >
+                                          ₹{currentReserve.toLocaleString('en-IN')}
+                                        </strong>
+                                      </div>
+                                    </div>
+                                    {(squadComposition.minPoolAPlayers !== null || squadComposition.minPoolBPlayers > 0) && (
+                                      <div className="flex items-center justify-between gap-1 text-[9px] text-text-muted/85 leading-none">
+                                        <span>A: ₹{breakdown.poolAReserve.toLocaleString('en-IN')}</span>
+                                        <span>B: ₹{breakdown.poolBReserve.toLocaleString('en-IN')}</span>
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  {/* Quick-bid buttons inside card */}
+                                  <div
+                                    className="grid grid-cols-2 gap-1.5"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <button
+                                      type="button"
+                                      disabled={disable500}
+                                      title={
+                                        elig500 && !elig500.isEligible
+                                          ? elig500.reason || 'Financially ineligible'
+                                          : `Place ₹${bid500Amount.toLocaleString('en-IN')} bid for ${team.name}`
+                                      }
+                                      onClick={() => submitTeamBid(team.id, team.name, bid500Amount)}
+                                      className="py-1.5 px-1 rounded bg-lime-accent hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-[11px] font-bold transition-colors border border-transparent disabled:border-border-subtle whitespace-nowrap"
+                                    >
+                                      +₹500
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={disable1000}
+                                      title={
+                                        elig1000 && !elig1000.isEligible
+                                          ? elig1000.reason || 'Financially ineligible'
+                                          : `Place ₹${bid1000Amount.toLocaleString('en-IN')} bid for ${team.name}`
+                                      }
+                                      onClick={() => submitTeamBid(team.id, team.name, bid1000Amount)}
+                                      className="py-1.5 px-1 rounded bg-lime-accent/90 hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-[11px] font-bold transition-colors border border-transparent disabled:border-border-subtle whitespace-nowrap"
+                                    >
+                                      +₹1,000
+                                    </button>
+                                  </div>
+
+                                  {ineligibilityExplanation && (
+                                    <div
+                                      title={ineligibilityExplanation}
+                                      className="text-[9px] font-mono text-amber-accent flex items-center gap-1 pt-1 border-t border-border-subtle/50 leading-tight"
+                                    >
+                                      <span className="material-symbols-outlined text-[12px] shrink-0">
+                                        shield
+                                      </span>
+                                      <span className="truncate">{ineligibilityExplanation}</span>
+                                    </div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* 4b. Manual Bid Amount Input */}
@@ -943,6 +1037,8 @@ export const LiveAuctionRoom: React.FC = () => {
                         config: squadComposition,
                         counts: computeTeamSquadCounts(selectedTeam.id, state.squadPlayers),
                         poolBBasePrice: state.poolBBasePrice,
+                        poolABasePrice: state.poolABasePrice,
+                        sessionStage: activeStage,
                       })
                     : null;
                 const manualDisabled =

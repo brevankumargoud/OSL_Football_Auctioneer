@@ -15,7 +15,7 @@ const provisionCaptainSchema = z.object({
 
 /**
  * GET /api/admin/captains
- * Administrator-only endpoint returning all 5 teams and their captain account provisioning status.
+ * Administrator-only endpoint returning all active teams and their captain account provisioning status.
  * Never exposes passwords or auth secrets.
  */
 export async function handleGetCaptains(
