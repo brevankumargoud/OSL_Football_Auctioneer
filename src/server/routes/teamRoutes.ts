@@ -137,6 +137,7 @@ export async function handleGetSquadMembers(
           settled_at,
           bids (
             id,
+            team_id,
             bid_sequence,
             bid_amount,
             placed_at,
@@ -169,9 +170,67 @@ export async function handleGetSquadMembers(
       };
     }
 
+    // Overlay immutable session-scoped team snapshots from session_teams (Migration 024)
+    // so upcoming edits to public.teams never leak into active/completed session rosters.
+    // Gracefully falls back to joined teams columns if snapshot columns are not yet migrated.
+    const snapshotMap = new Map<string, { name?: string; short_code?: string; logo_path?: string | null }>();
+    try {
+      const { data: snapshots } = await serverSupabase
+        .from('session_teams')
+        .select('team_id, team_name, short_code, logo_path')
+        .eq('session_id', sessionId);
+      if (Array.isArray(snapshots)) {
+        for (const s of snapshots as any[]) {
+          if (s?.team_id && s?.team_name) {
+            snapshotMap.set(s.team_id, {
+              name: s.team_name,
+              short_code: s.short_code,
+              logo_path: s.logo_path ?? null,
+            });
+          }
+        }
+      }
+    } catch {
+      // Pre-migration fallback: keep joined team fields
+    }
+
+    const hydratedSquads = (squads || []).map((sm: any) => {
+      const snap = snapshotMap.get(sm.team_id);
+      const nextLot =
+        sm.lot && Array.isArray(sm.lot.bids)
+          ? {
+              ...sm.lot,
+              bids: sm.lot.bids.map((b: any) => {
+                const bidSnap = b?.team_id ? snapshotMap.get(b.team_id) : undefined;
+                if (!bidSnap?.name) return b;
+                return {
+                  ...b,
+                  team: { ...(b.team || {}), name: bidSnap.name },
+                };
+              }),
+            }
+          : sm.lot;
+
+      if (!snap) {
+        return { ...sm, lot: nextLot };
+      }
+
+      return {
+        ...sm,
+        lot: nextLot,
+        team: {
+          ...(sm.team || {}),
+          id: sm.team_id,
+          name: snap.name || sm.team?.name,
+          short_code: snap.short_code || sm.team?.short_code,
+          logo_path: snap.logo_path !== undefined ? snap.logo_path : sm.team?.logo_path,
+        },
+      };
+    });
+
     return {
       status: 200,
-      body: { squads: (squads || []) as unknown as DbSquadMemberWithDetails[] },
+      body: { squads: hydratedSquads as unknown as DbSquadMemberWithDetails[] },
     };
   } catch (err: any) {
     console.error('[TeamRoutes] Unexpected error in handleGetSquadMembers:', err);
@@ -461,7 +520,7 @@ export async function handleUpdateTeam(
   try {
     const normalizedCaptain = captainName.trim().toLowerCase();
     const [otherTeamsRes, stagedRes] = await Promise.all([
-      client.from('teams').select('id, name, captain_name'),
+      client.from('teams').select('id, name, captain_name').eq('is_active', true),
       client.from('staging_players').select('id, name'),
     ]);
 

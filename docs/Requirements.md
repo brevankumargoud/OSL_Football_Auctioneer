@@ -66,3 +66,37 @@
 - All financial calculations (purse remaining, Pool A/B reserves, exact Pool A allocation, squad composition) remain authoritatively validated on the backend/database.
 - Targeted frontend state updates must derive from **server-confirmed mutation responses**, never speculative client-only writes for financial transitions.
 - See [performance-audit.md](engineering-notes/performance-audit.md) for the full Phase 1 audit report.
+
+
+---
+
+# Requirements — Auction Completion UX, Official Branding & DB Overload Fix (2026-12-24)
+
+## Workstream A: Full-Screen Auction Completion Experience
+- Replace the small top notification banner on `/live` with a full-screen completion view when the authoritative session completion state (`active_stage === 'concluded' || status === 'completed'`) is true.
+- Display a prominent `AUCTION COMPLETED` heading, supporting message, official Football Club RGUKT Ongole crest, subtle football pitch geometry, and a prominent `View Teams` button navigating to `/teams`.
+- Preserve normal `/live` UI during active auctions and ensure refreshes after completion stay on the completion screen.
+
+## Workstream B: Official Football Club RGUKT Ongole Branding
+- Add the official Football Club RGUKT Ongole logo asset (`public/fc-rgukt-ongole-logo.png`, cropped square from the supplied official image) and favicon (`public/favicon.png`).
+- Display `[Official Logo] OSL Auctioneer` in the top-left header, login page, and auth loading screen, preserving aspect ratio on dark backgrounds.
+- Serve the official logo as the browser favicon and `apple-touch-icon`.
+
+## Workstream C: Application-Wide Naming Update
+- Replace user-facing occurrences of `OSL Auction Engine` with `OSL Auctioneer`.
+- Set browser tab title in `index.html` to exactly `OSL Auctioneer`.
+- Preserve internal identifiers (`package.json` name, DB objects, API contracts, historical migration filenames).
+
+## Workstream D: Squad Composition & Purse Protection DB Error Fix
+- Resolve `function osl_calculate_combined_reserve(integer, integer, integer, integer, numeric, numeric, unknown) is not unique` when saving `SQUAD COMPOSITION & PURSE PROTECTION` settings.
+- Prepare a non-destructive, idempotent SQL migration for manual execution against the shared production/live database.
+
+
+---
+
+# Requirements — Upcoming Auction Setup Isolation, Team Deletion & Highest Bidder Logo (2026-12-24)
+
+- **Workstream A (Complete Team Removal in Setup):** Deleting a team in `/setup` removes it completely from upcoming auction configuration. No `Excluded / Historical Teams` section or `Restore` action is shown in `/setup`, while active/historical session records remain preserved.
+- **Workstream B (Setup vs Active Session Isolation):** Edits to team names, logos, captains, players, pool prices, purse, and squad rules in `/setup` must never mutate active or completed sessions (`/live` and `/teams`).
+- **Workstream C (Atomic Start Auction Boundary):** `Start Auction` (`osl_create_and_start_session`) validates upcoming config and atomically snapshots teams, players, pool prices, purse, and squad composition into a new session.
+- **Additional UX:** Display the current highest bidder's `TeamLogo` immediately beside `Bidding Team:` in the Current Highest Bid card on `/live`, sourced strictly from the active session's `state.teams`.

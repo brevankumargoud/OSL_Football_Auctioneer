@@ -30,3 +30,17 @@
 - **Realtime / Polling:** None currently; synchronization is pull-based.
 - **Deployment topology:** Catch-all Vercel Node serverless function (`api/index.mjs` via `vercel.json` rewrite) talking to Supabase Auth & PostgREST over HTTP. Function region vs. DB region parity should be checked in Phase 2 (`PERF-09`).
 - **Safety boundary:** Phase 1 made **zero** source code, schema, dependency, or deployment changes. Full audit: [performance-audit.md](engineering-notes/performance-audit.md).
+
+
+## Auction Completion UX, Official Branding & DB Overload Fix Context (2026-12-24)
+- **Official Assets:** `public/fc-rgukt-ongole-logo.png` (512×512) and `public/favicon.png` (128×128), cropped from the official Football Club RGUKT Ongole crest supplied by the user.
+- **Branding:** Browser title is `OSL Auctioneer`; user-facing `OSL Auction Engine` references replaced with `OSL Auctioneer` while preserving internal identifiers (`package.json`, DB objects, API routes, historical migrations).
+- **Completion Screen:** `LiveAuctionRoom.tsx` renders a full-screen completion view when `activeStage === 'concluded' || activeSession?.status === 'completed'`, linking directly to `/teams`.
+- **DB Overload Fix (Manual Apply Required):** `database/migrations/023_fix_combined_reserve_overload.sql` resolves the 7-arg vs 8-arg `osl_calculate_combined_reserve` PostgreSQL overload ambiguity caused by migrations `020` and `021`. **Do not execute automatically against the live DB.**
+
+
+## Upcoming Auction Setup Isolation Context (2026-12-24)
+- **Migration `024_session_snapshot_isolation.sql`** adds immutable team snapshot columns to `public.session_teams` and setup-level pool defaults to `public.auction_setup_settings`.
+- **Frontend:** `AuctionSetup.tsx` reads `upcomingTeams` via `GET /api/teams` (`is_active = true`) and no longer renders `Excluded / Historical Teams` or `Restore`.
+- **Live Auction UX:** `LiveAuctionRoom.tsx` renders `TeamLogo` beside `Bidding Team:` using the active session's `state.teams` snapshot (zero extra API calls).
+- **Manual Action Required:** Apply `023_fix_combined_reserve_overload.sql` and `024_session_snapshot_isolation.sql` manually in Supabase SQL Editor.

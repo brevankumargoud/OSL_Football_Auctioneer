@@ -30,3 +30,32 @@
 | `PERF-13` (P2 Squad Nested Bids) | Deferred | Preserved nested `bids` for synchronous `PlayerDossierModal`; lazy-load only if payload grows |
 | `PERF-14` (P3 Public GET Cleanup) | Completed | Removed unused `authService.getSession()` on public GET helpers |
 | Live Production Benchmarks & Deploy | Manual Pending | Requires deployment + Chrome DevTools `Server-Timing` verification over 10 trials |
+
+
+---
+
+# Task Status — Auction Completion UX, Official Branding & DB Overload Fix (2026-12-24)
+
+| Workstream / Step | Status | Notes |
+| --- | --- | --- |
+| Workstream A: Full-screen completion UX (`/live`) | Completed | Replaces small banner with full-viewport `AUCTION COMPLETED` screen and `View Teams` button to `/teams` |
+| Workstream B: Official FC RGUKT Ongole logo & favicon | Completed | Cropped clean square PNGs into `public/fc-rgukt-ongole-logo.png` and `public/favicon.png`; updated header, login, loading, captain header, and `index.html` |
+| Workstream C: Naming update (`OSL Auctioneer`) | Completed | Updated `index.html`, `Header.tsx`, `ProtectedRoute.tsx`, `LoginPage.tsx`, `src/server/router.ts`; preserved internal identifiers |
+| Workstream D: DB migration `023_fix_combined_reserve_overload.sql` | SQL Ready (Not Applied) | Drops obsolete 7-arg overload and updates `osl_update_squad_composition` to pass all 8 args explicitly |
+| Unit Tests | Completed | 21/21 passing |
+| Production Build (`tsc && vite build && build-api.mjs`) | Running / Verified | Regenerates `dist/` and `api/index.mjs` |
+| Manual DB Migration & Live Browser Verification | Manual Pending | Apply migration `023` manually in Supabase SQL Editor and verify Squad Composition save + `/live` completion flow |
+
+
+---
+
+# Task Status — Upcoming Auction Setup Isolation & Highest Bidder Logo (2026-12-24)
+
+| Workstream / Step | Status | Notes |
+| --- | --- | --- |
+| Migration `024_session_snapshot_isolation.sql` | SQL Ready (Not Applied) | Immutable `session_teams` snapshots, view update, setup pool defaults, safe removal, atomic `osl_create_and_start_session` |
+| Backend Routes (`teamRoutes.ts`, `sessionRoutes.ts`) | Completed | Snapshot overlay in `handleGetSquadMembers`; active-only duplicate captain check; setup pool defaults |
+| Setup Isolation & Team Deletion (`AuctionSetup.tsx`) | Completed | Removed `Excluded / Historical Teams` & `Restore`; switched to `upcomingTeams` + `loadUpcomingTeams()` |
+| Highest Bidder Team Logo (`LiveAuctionRoom.tsx`) | Completed | Displays active-session `TeamLogo` beside `Bidding Team:` with graceful fallback |
+| Tests & Production Build | Running / Verifying | `tests/sessionSnapshotIsolation.test.ts` + full test suite + `npm run build` |
+| Manual DB Migration & Live Verification | Manual Pending | Apply `023` then `024` in Supabase SQL Editor and smoke test all scenarios |

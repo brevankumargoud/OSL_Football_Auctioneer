@@ -80,3 +80,35 @@ Detailed findings and diagrams: [performance-audit.md](engineering-notes/perform
     - *Deps:* None.
     - *AC:* Public read helpers do not await `supabase.auth.getSession()` unnecessarily.
     - *Verify:* All tests and build pass.
+
+
+---
+
+# Tasks — Auction Completion UX, Official Branding & DB Overload Fix (2026-12-24)
+
+- [x] Inspect repository, docs, completion lifecycle, branding occurrences, and migration history.
+- [x] Confirm exact root cause of `osl_calculate_combined_reserve` overload ambiguity.
+- [x] Crop and export official Football Club RGUKT Ongole logo (`public/fc-rgukt-ongole-logo.png`) and favicon (`public/favicon.png`).
+- [x] Update `index.html` title to `OSL Auctioneer` and link favicon / apple-touch-icon.
+- [x] Update `Header.tsx`, `ProtectedRoute.tsx`, `LoginPage.tsx`, `CaptainLayout.tsx`, and `src/server/router.ts` branding.
+- [x] Implement full-screen `AUCTION COMPLETED` experience in `LiveAuctionRoom.tsx` with `View Teams` button linking to `/teams`.
+- [x] Create `database/migrations/023_fix_combined_reserve_overload.sql` (not applied to live DB).
+- [x] Run unit tests (21/21 passing) and production build.
+- [x] Update project documentation (`Requirements.md`, `Design.md`, `Tasks.md`, `Context.md`, `task_status.md`, `engineering-notes/feature-implementation-notes.md`).
+- [ ] **Manual:** Apply `database/migrations/023_fix_combined_reserve_overload.sql` in Supabase SQL Editor.
+- [ ] **Manual:** Verify saving Squad Composition & Purse Protection settings and live completion UX in production.
+
+
+---
+
+# Tasks — Upcoming Auction Setup Isolation & Highest Bidder Logo (2026-12-24)
+
+- [x] Trace schema, backend, and frontend coupling between `/setup`, `/live`, and `/teams`.
+- [x] Create `database/migrations/024_session_snapshot_isolation.sql` (not applied to live DB).
+- [x] Update `src/server/routes/teamRoutes.ts` to overlay `session_teams` snapshots in `handleGetSquadMembers` and scope duplicate captain checks to `is_active = true`.
+- [x] Update `src/server/routes/sessionRoutes.ts` to support setup-level pool base prices & increments.
+- [x] Update `src/screens/AuctionSetup.tsx` to remove `Excluded / Historical Teams` + `Restore` and isolate `upcomingTeams` from active session state.
+- [x] Update `src/screens/LiveAuctionRoom.tsx` to render `TeamLogo` next to `Bidding Team:` in Current Highest Bid card.
+- [x] Add `tests/sessionSnapshotIsolation.test.ts`, run all tests, and run `npm run build`.
+- [ ] **Manual:** Apply `database/migrations/024_session_snapshot_isolation.sql` in Supabase SQL Editor (after `023`).
+- [ ] **Manual:** Verify all 7 isolation scenarios in live app after deployment.

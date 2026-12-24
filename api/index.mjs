@@ -443,7 +443,11 @@ var transitionStageSchema = z.object({
   ])
 });
 var updateInitialPurseSchema = z.object({
-  initialPursePerTeam: z.number({ message: "Initial purse per team must be a valid number." }).positive("Initial purse per team must be greater than zero.")
+  initialPursePerTeam: z.number({ message: "Initial purse per team must be a valid number." }).positive("Initial purse per team must be greater than zero.").optional(),
+  poolABasePrice: z.number().nonnegative("Pool A base price must be non-negative.").optional(),
+  poolAMinIncrement: z.number().positive("Pool A minimum increment must be positive.").optional(),
+  poolBBasePrice: z.number().nonnegative("Pool B base price must be non-negative.").optional(),
+  poolBMinIncrement: z.number().positive("Pool B minimum increment must be positive.").optional()
 });
 async function handleGetActiveSession() {
   try {
@@ -593,7 +597,7 @@ async function handleTransitionStage(sessionId, rawBody, authHeader) {
 }
 async function handleGetSetupSettings() {
   try {
-    const { data, error } = await serverSupabase.from("auction_setup_settings").select("initial_purse_per_team, min_squad_size, min_pool_a_players, min_pool_b_players, exact_pool_a_allocation, updated_at").eq("id", "default").single();
+    const { data, error } = await serverSupabase.from("auction_setup_settings").select("*").eq("id", "default").single();
     if (error) {
       return {
         status: 500,
@@ -608,6 +612,10 @@ async function handleGetSetupSettings() {
         minPoolAPlayers: data?.min_pool_a_players === null || data?.min_pool_a_players === void 0 ? null : Number(data.min_pool_a_players),
         minPoolBPlayers: Number(data?.min_pool_b_players ?? 0),
         exactPoolAAllocation: Boolean(data?.exact_pool_a_allocation),
+        poolABasePrice: data?.pool_a_base_price === null || data?.pool_a_base_price === void 0 ? void 0 : Number(data.pool_a_base_price),
+        poolAMinIncrement: data?.pool_a_min_increment === null || data?.pool_a_min_increment === void 0 ? void 0 : Number(data.pool_a_min_increment),
+        poolBBasePrice: data?.pool_b_base_price === null || data?.pool_b_base_price === void 0 ? void 0 : Number(data.pool_b_base_price),
+        poolBMinIncrement: data?.pool_b_min_increment === null || data?.pool_b_min_increment === void 0 ? void 0 : Number(data.pool_b_min_increment),
         updatedAt: data?.updated_at || null
       }
     };
@@ -631,29 +639,51 @@ async function handleUpdateSetupSettings(rawBody, authHeader) {
       body: { error: "Validation Error", details: parsed.error.format() }
     };
   }
-  const { initialPursePerTeam } = parsed.data;
+  const {
+    initialPursePerTeam,
+    poolABasePrice,
+    poolAMinIncrement,
+    poolBBasePrice,
+    poolBMinIncrement
+  } = parsed.data;
   const token = authHeader.replace(/^Bearer\s+/i, "").trim();
   const client = getAuthenticatedServerSupabase(token);
   try {
-    const { data: upserted, error: upsertErr } = await client.from("auction_setup_settings").upsert(
-      {
-        id: "default",
-        initial_purse_per_team: initialPursePerTeam,
-        updated_at: (/* @__PURE__ */ new Date()).toISOString()
-      },
-      { onConflict: "id" }
-    ).select().single();
+    const patchPayload = {
+      id: "default",
+      updated_at: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (initialPursePerTeam !== void 0) {
+      patchPayload.initial_purse_per_team = initialPursePerTeam;
+    }
+    if (poolABasePrice !== void 0) {
+      patchPayload.pool_a_base_price = poolABasePrice;
+    }
+    if (poolAMinIncrement !== void 0) {
+      patchPayload.pool_a_min_increment = poolAMinIncrement;
+    }
+    if (poolBBasePrice !== void 0) {
+      patchPayload.pool_b_base_price = poolBBasePrice;
+    }
+    if (poolBMinIncrement !== void 0) {
+      patchPayload.pool_b_min_increment = poolBMinIncrement;
+    }
+    const { data: upserted, error: upsertErr } = await client.from("auction_setup_settings").upsert(patchPayload, { onConflict: "id" }).select().single();
     if (upsertErr) {
       return {
         status: 400,
-        body: { error: upsertErr.message || "Failed to save setup initial purse setting." }
+        body: { error: upsertErr.message || "Failed to save setup settings." }
       };
     }
     return {
       status: 200,
       body: {
         status: "success",
-        initialPursePerTeam: Number(upserted.initial_purse_per_team)
+        initialPursePerTeam: Number(upserted.initial_purse_per_team),
+        poolABasePrice: upserted.pool_a_base_price === null || upserted.pool_a_base_price === void 0 ? void 0 : Number(upserted.pool_a_base_price),
+        poolAMinIncrement: upserted.pool_a_min_increment === null || upserted.pool_a_min_increment === void 0 ? void 0 : Number(upserted.pool_a_min_increment),
+        poolBBasePrice: upserted.pool_b_base_price === null || upserted.pool_b_base_price === void 0 ? void 0 : Number(upserted.pool_b_base_price),
+        poolBMinIncrement: upserted.pool_b_min_increment === null || upserted.pool_b_min_increment === void 0 ? void 0 : Number(upserted.pool_b_min_increment)
       }
     };
   } catch (err) {
@@ -995,6 +1025,7 @@ async function handleGetSquadMembers(sessionId, teamId) {
           settled_at,
           bids (
             id,
+            team_id,
             bid_sequence,
             bid_amount,
             placed_at,
@@ -1021,9 +1052,53 @@ async function handleGetSquadMembers(sessionId, teamId) {
         body: { error: `Database error querying squad members: ${error.message}` }
       };
     }
+    const snapshotMap = /* @__PURE__ */ new Map();
+    try {
+      const { data: snapshots } = await serverSupabase.from("session_teams").select("team_id, team_name, short_code, logo_path").eq("session_id", sessionId);
+      if (Array.isArray(snapshots)) {
+        for (const s of snapshots) {
+          if (s?.team_id && s?.team_name) {
+            snapshotMap.set(s.team_id, {
+              name: s.team_name,
+              short_code: s.short_code,
+              logo_path: s.logo_path ?? null
+            });
+          }
+        }
+      }
+    } catch {
+    }
+    const hydratedSquads = (squads || []).map((sm) => {
+      const snap = snapshotMap.get(sm.team_id);
+      const nextLot = sm.lot && Array.isArray(sm.lot.bids) ? {
+        ...sm.lot,
+        bids: sm.lot.bids.map((b) => {
+          const bidSnap = b?.team_id ? snapshotMap.get(b.team_id) : void 0;
+          if (!bidSnap?.name) return b;
+          return {
+            ...b,
+            team: { ...b.team || {}, name: bidSnap.name }
+          };
+        })
+      } : sm.lot;
+      if (!snap) {
+        return { ...sm, lot: nextLot };
+      }
+      return {
+        ...sm,
+        lot: nextLot,
+        team: {
+          ...sm.team || {},
+          id: sm.team_id,
+          name: snap.name || sm.team?.name,
+          short_code: snap.short_code || sm.team?.short_code,
+          logo_path: snap.logo_path !== void 0 ? snap.logo_path : sm.team?.logo_path
+        }
+      };
+    });
     return {
       status: 200,
-      body: { squads: squads || [] }
+      body: { squads: hydratedSquads }
     };
   } catch (err) {
     console.error("[TeamRoutes] Unexpected error in handleGetSquadMembers:", err);
@@ -1227,7 +1302,7 @@ async function handleUpdateTeam(teamId, rawBody, authHeader) {
   try {
     const normalizedCaptain = captainName.trim().toLowerCase();
     const [otherTeamsRes, stagedRes] = await Promise.all([
-      client.from("teams").select("id, name, captain_name"),
+      client.from("teams").select("id, name, captain_name").eq("is_active", true),
       client.from("staging_players").select("id, name")
     ]);
     if (!otherTeamsRes.error && Array.isArray(otherTeamsRes.data)) {
@@ -3218,7 +3293,7 @@ async function handleApiRequest(req, res) {
         reply(200, {
           status: "healthy",
           timestamp: (/* @__PURE__ */ new Date()).toISOString(),
-          service: "OSL Auction Engine Backend API"
+          service: "OSL Auctioneer Backend API"
         });
         return;
       }

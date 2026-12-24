@@ -37,7 +37,12 @@ const transitionStageSchema = z.object({
 const updateInitialPurseSchema = z.object({
   initialPursePerTeam: z
     .number({ message: 'Initial purse per team must be a valid number.' })
-    .positive('Initial purse per team must be greater than zero.'),
+    .positive('Initial purse per team must be greater than zero.')
+    .optional(),
+  poolABasePrice: z.number().nonnegative('Pool A base price must be non-negative.').optional(),
+  poolAMinIncrement: z.number().positive('Pool A minimum increment must be positive.').optional(),
+  poolBBasePrice: z.number().nonnegative('Pool B base price must be non-negative.').optional(),
+  poolBMinIncrement: z.number().positive('Pool B minimum increment must be positive.').optional(),
 });
 
 export async function handleGetActiveSession(): Promise<{ status: number; body: any }> {
@@ -261,7 +266,7 @@ export async function handleGetSetupSettings(): Promise<{ status: number; body: 
   try {
     const { data, error } = await serverSupabase
       .from('auction_setup_settings')
-      .select('initial_purse_per_team, min_squad_size, min_pool_a_players, min_pool_b_players, exact_pool_a_allocation, updated_at')
+      .select('*')
       .eq('id', 'default')
       .single();
 
@@ -283,6 +288,22 @@ export async function handleGetSetupSettings(): Promise<{ status: number; body: 
             : Number(data.min_pool_a_players),
         minPoolBPlayers: Number(data?.min_pool_b_players ?? 0),
         exactPoolAAllocation: Boolean(data?.exact_pool_a_allocation),
+        poolABasePrice:
+          data?.pool_a_base_price === null || data?.pool_a_base_price === undefined
+            ? undefined
+            : Number(data.pool_a_base_price),
+        poolAMinIncrement:
+          data?.pool_a_min_increment === null || data?.pool_a_min_increment === undefined
+            ? undefined
+            : Number(data.pool_a_min_increment),
+        poolBBasePrice:
+          data?.pool_b_base_price === null || data?.pool_b_base_price === undefined
+            ? undefined
+            : Number(data.pool_b_base_price),
+        poolBMinIncrement:
+          data?.pool_b_min_increment === null || data?.pool_b_min_increment === undefined
+            ? undefined
+            : Number(data.pool_b_min_increment),
         updatedAt: data?.updated_at || null,
       },
     };
@@ -317,28 +338,47 @@ export async function handleUpdateSetupSettings(
     };
   }
 
-  const { initialPursePerTeam } = parsed.data;
+  const {
+    initialPursePerTeam,
+    poolABasePrice,
+    poolAMinIncrement,
+    poolBBasePrice,
+    poolBMinIncrement,
+  } = parsed.data;
   const token = authHeader!.replace(/^Bearer\s+/i, '').trim();
   const client = getAuthenticatedServerSupabase(token);
 
   try {
+    const patchPayload: Record<string, any> = {
+      id: 'default',
+      updated_at: new Date().toISOString(),
+    };
+    if (initialPursePerTeam !== undefined) {
+      patchPayload.initial_purse_per_team = initialPursePerTeam;
+    }
+    if (poolABasePrice !== undefined) {
+      patchPayload.pool_a_base_price = poolABasePrice;
+    }
+    if (poolAMinIncrement !== undefined) {
+      patchPayload.pool_a_min_increment = poolAMinIncrement;
+    }
+    if (poolBBasePrice !== undefined) {
+      patchPayload.pool_b_base_price = poolBBasePrice;
+    }
+    if (poolBMinIncrement !== undefined) {
+      patchPayload.pool_b_min_increment = poolBMinIncrement;
+    }
+
     const { data: upserted, error: upsertErr } = await client
       .from('auction_setup_settings')
-      .upsert(
-        {
-          id: 'default',
-          initial_purse_per_team: initialPursePerTeam,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
-      )
+      .upsert(patchPayload, { onConflict: 'id' })
       .select()
       .single();
 
     if (upsertErr) {
       return {
         status: 400,
-        body: { error: upsertErr.message || 'Failed to save setup initial purse setting.' },
+        body: { error: upsertErr.message || 'Failed to save setup settings.' },
       };
     }
 
@@ -347,6 +387,22 @@ export async function handleUpdateSetupSettings(
       body: {
         status: 'success',
         initialPursePerTeam: Number(upserted.initial_purse_per_team),
+        poolABasePrice:
+          upserted.pool_a_base_price === null || upserted.pool_a_base_price === undefined
+            ? undefined
+            : Number(upserted.pool_a_base_price),
+        poolAMinIncrement:
+          upserted.pool_a_min_increment === null || upserted.pool_a_min_increment === undefined
+            ? undefined
+            : Number(upserted.pool_a_min_increment),
+        poolBBasePrice:
+          upserted.pool_b_base_price === null || upserted.pool_b_base_price === undefined
+            ? undefined
+            : Number(upserted.pool_b_base_price),
+        poolBMinIncrement:
+          upserted.pool_b_min_increment === null || upserted.pool_b_min_increment === undefined
+            ? undefined
+            : Number(upserted.pool_b_min_increment),
       },
     };
   } catch (err: any) {
