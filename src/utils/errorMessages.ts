@@ -31,12 +31,19 @@ export function sanitizeUserFacingError(
     return 'A player with this name already exists in the staged list. Please enter a unique name.';
   }
 
-  if (lower.includes('uq_teams_name')) {
-    return 'This team name is already used by another franchise. Please enter a unique team name.';
+  if (
+    lower.includes('uq_teams_name') ||
+    lower.includes('uq_teams_active_name_ci') ||
+    lower.includes('uq_session_teams_session_name_ci')
+  ) {
+    return 'This team name is already used by another team in the current session. Please enter a unique team name.';
   }
 
-  if (lower.includes('uq_teams_short_code')) {
-    return 'This team short code is already used by another franchise. Please choose a different team name.';
+  if (
+    lower.includes('uq_teams_short_code') ||
+    lower.includes('uq_teams_active_short_code_ci')
+  ) {
+    return 'This team short code is already used by another team in the current session. Please choose a different short code.';
   }
 
   if (lower.includes('duplicate key value violates unique constraint')) {
@@ -56,6 +63,9 @@ export function sanitizeUserFacingError(
   }
 
   if (lower.includes('null value in column')) {
+    if (lower.includes('session_teams')) {
+      return 'The application configuration is out of sync with the database. Please apply the latest database updates and try again.';
+    }
     return 'A required field is missing. Please fill in all required details and try again.';
   }
 

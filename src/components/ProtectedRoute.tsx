@@ -14,7 +14,7 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
   requireAdmin = true,
   allowedRoles,
 }) => {
-  const { status, user, isAdmin, isCaptain, signOut } = useAuth();
+  const { status, user, isAdmin, isCaptain, error, signOut, refreshAuth } = useAuth();
   const location = useLocation();
   const permittedRoles: AuthRole[] = allowedRoles ?? (requireAdmin ? ['admin'] : ['admin', 'captain']);
 
@@ -61,6 +61,48 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
     return children;
   }
 
+  // Transient verification error (network / RPC failure) -> recoverable retry screen, NOT denial
+  if (status === 'error') {
+    return (
+      <div className="min-h-screen bg-[#101418] text-[#F4F5F0] flex flex-col items-center justify-center px-4 py-12">
+        <div className="bg-surface-card border border-amber-accent/40 rounded-2xl p-8 max-w-xl w-full shadow-2xl text-center flex flex-col items-center">
+          <div className="w-16 h-16 rounded-2xl bg-amber-accent/10 border border-amber-accent/30 flex items-center justify-center text-amber-accent mb-6">
+            <span className="material-symbols-outlined text-3xl">cloud_off</span>
+          </div>
+
+          <span className="font-headline text-xs uppercase tracking-widest text-amber-accent font-bold px-3 py-1 bg-amber-accent/10 border border-amber-accent/20 rounded-full mb-3">
+            Verification Error
+          </span>
+
+          <h1 className="font-headline text-3xl font-bold uppercase tracking-wider text-primary mb-2">
+            Unable to Verify Authorization
+          </h1>
+
+          <p className="font-sans text-sm text-on-surface-muted mb-6 leading-relaxed">
+            {error || 'A temporary server or network error prevented verifying your administrator privileges. Your account access has not been revoked.'}
+          </p>
+
+          <div className="flex flex-wrap justify-center gap-4">
+            <button
+              onClick={() => refreshAuth()}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-[#C7F36B] hover:bg-[#b8e75b] text-[#132200] font-headline text-sm uppercase tracking-wider font-bold transition-all"
+            >
+              <span className="material-symbols-outlined text-base">refresh</span>
+              Retry Verification
+            </button>
+            <button
+              onClick={() => signOut()}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg bg-surface-dark hover:bg-surface-card-hover border border-surface-border text-primary font-headline text-sm uppercase tracking-wider font-bold transition-all"
+            >
+              <span className="material-symbols-outlined text-base text-on-surface-muted">logout</span>
+              Sign Out & Switch Account
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   // Authenticated user lacking required role privileges
   if (!isAdmin || status === 'authenticated_non_admin') {
     return (
@@ -91,7 +133,7 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
               Execute this command in your Supabase SQL Editor:
             </p>
             <pre className="font-mono text-xs text-accent bg-black/60 p-3 rounded mt-2 overflow-x-auto border border-surface-border/50">
-              {`INSERT INTO public.app_admin_users (user_id, email, role)\nVALUES ('${user.id}', '${user.email}', 'auction_admin')\nON CONFLICT (user_id) DO UPDATE SET role = 'auction_admin';`}
+              {`INSERT INTO public.app_admin_users (user_id, email, role)\nVALUES ('${user.id}', '${user.email}', 'auction_admin')\nON CONFLICT (user_id) DO NOTHING;`}
             </pre>
           </div>
 

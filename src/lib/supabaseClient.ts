@@ -165,36 +165,62 @@ export const authService = {
   async verifyAdminStatus(userId: string, _accessToken?: string): Promise<boolean> {
     if (!isSupabaseConfigured()) return false;
 
+    let rpcError: any = null;
+    let tableError: any = null;
+
     try {
       // 1. Authoritative RPC check: executes is_auction_admin() in PostgreSQL
-      const { data: rpcResult, error: rpcError } = await supabase.rpc('is_auction_admin');
+      const { data: rpcResult, error } = await supabase.rpc('is_auction_admin');
+      rpcError = error;
 
       if (!rpcError && typeof rpcResult === 'boolean') {
         return rpcResult;
       }
 
+      if (rpcError) {
+        console.warn('[Auth] is_auction_admin RPC failed, falling back to app_admin_users:', rpcError.message || rpcError);
+      }
+
       // 2. Fallback: Query app_admin_users registry directly
-      const { data: adminRows, error: tableError } = await supabase
+      const { data: adminRows, error: tblErr } = await supabase
         .from('app_admin_users')
         .select('role')
         .eq('user_id', userId)
         .in('role', ['auction_admin', 'super_admin'])
         .limit(1);
+      tableError = tblErr;
 
       if (!tableError && Array.isArray(adminRows) && adminRows.length > 0) {
         return true;
       }
 
+      if (tableError) {
+        console.warn('[Auth] app_admin_users fallback query failed:', tableError.message || tableError);
+      }
+
       // 3. Check server-controlled app_metadata (never editable by client)
-      const { data: { user } } = await supabase.auth.getUser();
-      if (user?.app_metadata?.role && ['auction_admin', 'super_admin'].includes(user.app_metadata.role)) {
+      const { data: { user }, error: userError } = await supabase.auth.getUser();
+      if (!userError && user?.app_metadata?.role && ['auction_admin', 'super_admin'].includes(user.app_metadata.role)) {
         return true;
       }
 
-      return false;
-    } catch (err) {
+      // If both authoritative DB checks failed (transient RPC/network/token error),
+      // do NOT collapse the failure into a definitive denial (`false`).
+      if (rpcError && tableError) {
+        throw new Error('Unable to verify administrator authorization due to a temporary server or network error.');
+      }
+
+      // If RPC failed and app_admin_users returned no rows cleanly, treat as definitive denial.
+      if (!tableError) {
+        return false;
+      }
+
+      throw new Error('Unable to verify administrator authorization due to a temporary server or network error.');
+    } catch (err: any) {
       console.error('Failed to verify admin status against database:', err);
-      return false;
+      throw err instanceof Error
+        ? err
+        : new Error('Unable to verify administrator authorization due to a temporary server or network error.');
     }
   },
 
@@ -253,6 +279,7 @@ export const authService = {
     isAdmin: boolean;
     captainProfile: CaptainProfile | null;
     error: string | null;
+    verificationError?: string | null;
   }> {
     if (!isSupabaseConfigured()) {
       return {
@@ -294,8 +321,23 @@ export const authService = {
       const mappedSession = mapSupabaseSession(data.session);
 
       // Verify authoritative database administrator status first, then captain status
-      const isAdmin = await this.verifyAdminStatus(data.user.id);
-      const captainProfile = isAdmin ? null : await this.verifyCaptainStatus(data.user.id);
+      let isAdmin = false;
+      let captainProfile: CaptainProfile | null = null;
+      try {
+        isAdmin = await this.verifyAdminStatus(data.user.id);
+        captainProfile = isAdmin ? null : await this.verifyCaptainStatus(data.user.id);
+      } catch (verifyErr: any) {
+        return {
+          session: mappedSession,
+          rawSession: data.session,
+          isAdmin: false,
+          captainProfile: null,
+          error: null,
+          verificationError:
+            verifyErr?.message ||
+            'Unable to verify account authorization due to a temporary server or network error.',
+        };
+      }
 
       return {
         session: mappedSession,
@@ -303,6 +345,7 @@ export const authService = {
         isAdmin,
         captainProfile,
         error: null,
+        verificationError: null,
       };
     } catch (err: any) {
       return {
