@@ -25,14 +25,16 @@ export const Header: React.FC = () => {
     <header className="fixed top-0 left-0 w-full z-50 bg-[#101418]/95 backdrop-blur-md border-b border-surface-border">
       <div className="h-16 w-full px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-6">
         {/* Brand Logo & Title */}
-        <NavLink to="/" className="flex items-center gap-3 shrink-0 hover:opacity-90 transition-opacity group">
-          <div className="w-8 h-8 rounded bg-[#C7F36B] flex items-center justify-center font-headline font-black text-xl text-[#101418] shadow-[0_0_10px_rgba(199,243,107,0.3)] group-hover:scale-105 transition-transform">
-            <span className="material-symbols-outlined text-lg text-[#101418]">sports_soccer</span>
-          </div>
+        <NavLink to="/" className="flex items-center gap-2.5 sm:gap-3 shrink-0 hover:opacity-90 transition-opacity group">
+          <img
+            src="/fc-rgukt-ongole-logo.png"
+            alt="Football Club RGUKT Ongole Logo"
+            className="w-9 h-9 rounded-full object-cover shadow-[0_0_12px_rgba(199,243,107,0.22)] group-hover:scale-105 transition-transform shrink-0"
+          />
           <div className="flex flex-col">
             <div className="flex items-baseline gap-2">
-              <span className="font-headline text-lg font-bold tracking-wider text-primary uppercase group-hover:text-accent-hover transition-colors">
-                OSL AUCTION ENGINE
+              <span className="font-headline text-base sm:text-lg font-bold tracking-wider text-primary group-hover:text-accent-hover transition-colors whitespace-nowrap">
+                OSL Auctioneer
               </span>
               <span className="font-mono text-xs text-on-surface-muted uppercase tracking-widest font-medium hidden 2xl:inline">
                 // {activeSession?.season_label || '2025-26 SEASON'}
@@ -74,7 +76,7 @@ export const Header: React.FC = () => {
 
           <button
             onClick={handleSignOut}
-            title="Sign out of auction engine"
+            title="Sign out of OSL Auctioneer"
             className="flex items-center gap-1.5 px-3.5 py-1.5 bg-surface-dark hover:bg-surface-card-hover border border-surface-border text-on-surface-muted hover:text-primary rounded-md text-xs font-headline uppercase tracking-wider font-semibold transition-all group"
           >
             <span className="material-symbols-outlined text-sm text-on-surface-muted group-hover:text-red-400 transition-colors">

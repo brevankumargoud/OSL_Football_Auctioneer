@@ -229,7 +229,7 @@ export async function handleApiRequest(
       reply(200, {
         status: 'healthy',
         timestamp: new Date().toISOString(),
-        service: 'OSL Auction Engine Backend API',
+        service: 'OSL Auctioneer Backend API',
       });
       return;
     }

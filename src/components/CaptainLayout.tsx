@@ -42,9 +42,11 @@ export const CaptainLayout: React.FC = () => {
       <header className="fixed top-0 left-0 w-full z-50 bg-[#101418]/95 backdrop-blur-md border-b border-surface-border">
         <div className="h-16 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 shrink-0">
-            <div className="w-8 h-8 rounded bg-[#C7F36B] flex items-center justify-center font-headline font-black text-xl text-[#101418] shadow-[0_0_10px_rgba(199,243,107,0.3)]">
-              <span className="material-symbols-outlined text-lg text-[#101418]">sports_soccer</span>
-            </div>
+            <img
+              src="/fc-rgukt-ongole-logo.png"
+              alt="Football Club RGUKT Ongole Logo"
+              className="w-9 h-9 rounded-full object-cover shadow-[0_0_10px_rgba(199,243,107,0.22)] shrink-0"
+            />
             <div className="flex items-baseline gap-2">
               <span className="font-headline text-lg font-bold tracking-wider text-primary uppercase">
                 OSL TEAMS PORTAL
