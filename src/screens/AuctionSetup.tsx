@@ -228,10 +228,30 @@ export const AuctionSetup: React.FC = () => {
     e.preventDefault();
     const trimmedName = newTeamName.trim();
     const trimmedCaptain = newTeamCaptainName.trim();
-    if (!trimmedName || !trimmedCaptain) {
-      setAddTeamError('Team name and captain name are required.');
+    if (!trimmedName || !trimmedCaptain || !newTeamCaptainRole) {
+      setAddTeamError('Team name, captain name, and captain position are required.');
       return;
     }
+
+    // Session-scoped duplicate check against active upcoming teams only
+    const isDuplicateTeam = upcomingTeams.some(
+      (t) => t.name.trim().toLowerCase() === trimmedName.toLowerCase()
+    );
+    if (isDuplicateTeam) {
+      setAddTeamError(`A team named "${trimmedName}" already exists in the current auction setup.`);
+      return;
+    }
+
+    const dupCaptainTeam = upcomingTeams.find(
+      (t) => t.captainName.trim().toLowerCase() === trimmedCaptain.toLowerCase()
+    );
+    if (dupCaptainTeam) {
+      setAddTeamError(
+        `Captain "${trimmedCaptain}" is already leading ${dupCaptainTeam.name}. Please enter a unique captain name.`
+      );
+      return;
+    }
+
     setIsCreatingTeam(true);
     setAddTeamError(null);
     try {

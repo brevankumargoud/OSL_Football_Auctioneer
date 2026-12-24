@@ -9,9 +9,15 @@ import type {
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const createTeamSchema = z.object({
-  name: z.string().trim().min(1, 'Team name cannot be empty.'),
-  captainName: z.string().trim().min(1, 'Captain name cannot be empty.'),
+export const createTeamSchema = z.object({
+  name: z
+    .string({ message: 'Team name is required.' })
+    .trim()
+    .min(1, 'Team name cannot be empty.'),
+  captainName: z
+    .string({ message: 'Captain name is required.' })
+    .trim()
+    .min(1, 'Captain name cannot be empty.'),
   captainRole: z.enum(['Forward', 'Midfielder', 'Defender', 'Goalkeeper'] as const, {
     message: 'Captain role must be Forward, Midfielder, Defender, or Goalkeeper.',
   }),
@@ -570,7 +576,9 @@ export async function handleUpdateTeam(
         ? 403
         : msg.includes('not found')
         ? 404
-        : msg.includes('Duplicate Team Name') || msg.includes('Validation Error')
+        : msg.includes('Duplicate Team Name') || msg.includes('Conflict')
+        ? 409
+        : msg.includes('Validation Error')
         ? 400
         : 500;
       return {

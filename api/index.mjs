@@ -11,11 +11,11 @@ function sanitizeUserFacingError(rawError, fallback = "An unexpected operation e
   if (lower.includes("uq_staging_players_name_ci")) {
     return "A player with this name already exists in the staged list. Please enter a unique name.";
   }
-  if (lower.includes("uq_teams_name")) {
-    return "This team name is already used by another franchise. Please enter a unique team name.";
+  if (lower.includes("uq_teams_name") || lower.includes("uq_teams_active_name_ci") || lower.includes("uq_session_teams_session_name_ci")) {
+    return "This team name is already used by another team in the current session. Please enter a unique team name.";
   }
-  if (lower.includes("uq_teams_short_code")) {
-    return "This team short code is already used by another franchise. Please choose a different team name.";
+  if (lower.includes("uq_teams_short_code") || lower.includes("uq_teams_active_short_code_ci")) {
+    return "This team short code is already used by another team in the current session. Please choose a different short code.";
   }
   if (lower.includes("duplicate key value violates unique constraint")) {
     return "This entry duplicates an existing record. Please enter a unique name.";
@@ -30,6 +30,9 @@ function sanitizeUserFacingError(rawError, fallback = "An unexpected operation e
     return "One or more entered values are outside the permitted auction rules.";
   }
   if (lower.includes("null value in column")) {
+    if (lower.includes("session_teams")) {
+      return "The application configuration is out of sync with the database. Please apply the latest database updates and try again.";
+    }
     return "A required field is missing. Please fill in all required details and try again.";
   }
   if (lower.includes("invalid input syntax for type uuid")) {
@@ -926,8 +929,8 @@ async function handleUpdateSetupSquadComposition(rawBody, authHeader) {
 import { z as z2 } from "zod";
 var uuidRegex2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var createTeamSchema = z2.object({
-  name: z2.string().trim().min(1, "Team name cannot be empty."),
-  captainName: z2.string().trim().min(1, "Captain name cannot be empty."),
+  name: z2.string({ message: "Team name is required." }).trim().min(1, "Team name cannot be empty."),
+  captainName: z2.string({ message: "Captain name is required." }).trim().min(1, "Captain name cannot be empty."),
   captainRole: z2.enum(["Forward", "Midfielder", "Defender", "Goalkeeper"], {
     message: "Captain role must be Forward, Midfielder, Defender, or Goalkeeper."
   }),
@@ -1339,7 +1342,7 @@ async function handleUpdateTeam(teamId, rawBody, authHeader) {
     });
     if (rpcError) {
       const msg = rpcError.message || "Failed to update team via osl_update_team.";
-      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : msg.includes("Duplicate Team Name") || msg.includes("Validation Error") ? 400 : 500;
+      const status = msg.includes("Access Denied") ? 403 : msg.includes("not found") ? 404 : msg.includes("Duplicate Team Name") || msg.includes("Conflict") ? 409 : msg.includes("Validation Error") ? 400 : 500;
       return {
         status,
         body: { error: msg }
