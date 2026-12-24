@@ -35,6 +35,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     isAdmin: boolean;
     captainProfile: CaptainProfile | null;
   } | null>(null);
+  const inFlightVerificationRef = useRef<{
+    userId: string;
+    promise: Promise<{ isAdmin: boolean; captainProfile: CaptainProfile | null }>;
+  } | null>(null);
 
   /**
    * Core handler for applying a Supabase Session to React state.
@@ -51,10 +55,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (!supabaseSession || !supabaseSession.user) {
         if (currentReqId === requestIdRef.current) {
           roleCacheRef.current = null;
+          inFlightVerificationRef.current = null;
           setSession(null);
           setUser(null);
           setIsAdmin(false);
           setCaptainProfile(null);
+          setError(null);
           setStatus('unauthenticated');
         }
         return false;
@@ -68,43 +74,66 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setUser(mapped.user);
       }
 
+      // Only reuse cached POSITIVE authorization on TOKEN_REFRESHED for the same user.
+      // Never cache or replay denials or transient verification errors across refreshes.
       if (
-        (event === 'TOKEN_REFRESHED' || event !== 'USER_UPDATED') &&
+        event === 'TOKEN_REFRESHED' &&
         roleCacheRef.current &&
-        roleCacheRef.current.userId === userId
+        roleCacheRef.current.userId === userId &&
+        (roleCacheRef.current.isAdmin || roleCacheRef.current.captainProfile !== null)
       ) {
         const cached = roleCacheRef.current;
         if (currentReqId === requestIdRef.current) {
           setIsAdmin(cached.isAdmin);
           setCaptainProfile(cached.captainProfile);
-          setStatus(
-            cached.isAdmin
-              ? 'authenticated_admin'
-              : cached.captainProfile
-              ? 'authenticated_captain'
-              : 'authenticated_non_admin'
-          );
+          setError(null);
+          setStatus(cached.isAdmin ? 'authenticated_admin' : 'authenticated_captain');
         }
-        return cached.isAdmin || Boolean(cached.captainProfile);
+        return true;
       }
 
       try {
-        const adminVerified = await authService.verifyAdminStatus(
-          userId,
-          supabaseSession.access_token
-        );
-        const capProfile = adminVerified
-          ? null
-          : await authService.verifyCaptainStatus(userId);
+        // Deduplicate concurrent startup verification calls for the same userId
+        let verificationPromise: Promise<{ isAdmin: boolean; captainProfile: CaptainProfile | null }>;
+        if (
+          event !== 'USER_UPDATED' &&
+          inFlightVerificationRef.current &&
+          inFlightVerificationRef.current.userId === userId
+        ) {
+          verificationPromise = inFlightVerificationRef.current.promise;
+        } else {
+          verificationPromise = (async () => {
+            const adminVerified = await authService.verifyAdminStatus(
+              userId,
+              supabaseSession.access_token
+            );
+            const capProfile = adminVerified
+              ? null
+              : await authService.verifyCaptainStatus(userId);
+            return { isAdmin: adminVerified, captainProfile: capProfile };
+          })();
+          inFlightVerificationRef.current = { userId, promise: verificationPromise };
+        }
+
+        const { isAdmin: adminVerified, captainProfile: capProfile } = await verificationPromise;
+
+        if (inFlightVerificationRef.current?.promise === verificationPromise) {
+          inFlightVerificationRef.current = null;
+        }
 
         if (currentReqId === requestIdRef.current) {
-          roleCacheRef.current = {
-            userId,
-            isAdmin: adminVerified,
-            captainProfile: capProfile,
-          };
+          if (adminVerified || capProfile) {
+            roleCacheRef.current = {
+              userId,
+              isAdmin: adminVerified,
+              captainProfile: capProfile,
+            };
+          } else {
+            roleCacheRef.current = null;
+          }
           setIsAdmin(adminVerified);
           setCaptainProfile(capProfile);
+          setError(null);
           setStatus(
             adminVerified
               ? 'authenticated_admin'
@@ -115,11 +144,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
         return adminVerified || Boolean(capProfile);
       } catch (err: any) {
+        if (inFlightVerificationRef.current?.userId === userId) {
+          inFlightVerificationRef.current = null;
+        }
         if (currentReqId === requestIdRef.current) {
+          // Transient RPC/network failure must NOT be cached as a denial
+          roleCacheRef.current = null;
           setIsAdmin(false);
           setCaptainProfile(null);
           setStatus('error');
-          setError(err?.message || 'Failed to verify user authorization.');
+          setError(
+            err?.message ||
+              'Unable to verify administrator authorization due to a temporary server or network error.'
+          );
         }
         return false;
       }
@@ -164,6 +201,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       if (event === 'SIGNED_OUT') {
         roleCacheRef.current = null;
+        inFlightVerificationRef.current = null;
         setSession(null);
         setUser(null);
         setIsAdmin(false);
@@ -204,11 +242,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (res.session && res.rawSession) {
-      roleCacheRef.current = {
-        userId: res.session.user.id,
-        isAdmin: res.isAdmin,
-        captainProfile: res.captainProfile,
-      };
+      if (res.verificationError) {
+        roleCacheRef.current = null;
+        inFlightVerificationRef.current = null;
+        setSession(res.session);
+        setUser(res.session.user);
+        setIsAdmin(false);
+        setCaptainProfile(null);
+        setError(res.verificationError);
+        setStatus('error');
+        return { success: false, error: res.verificationError };
+      }
+
+      if (res.isAdmin || res.captainProfile) {
+        roleCacheRef.current = {
+          userId: res.session.user.id,
+          isAdmin: res.isAdmin,
+          captainProfile: res.captainProfile,
+        };
+      } else {
+        roleCacheRef.current = null;
+      }
       setSession(res.session);
       setUser(res.session.user);
       setIsAdmin(res.isAdmin);
@@ -238,6 +292,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const signOut = async () => {
     ++requestIdRef.current;
     roleCacheRef.current = null;
+    inFlightVerificationRef.current = null;
 
     // Invalidate state immediately to prevent protected content flashes
     setSession(null);
@@ -258,6 +313,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setStatus('loading');
     setError(null);
     roleCacheRef.current = null;
+    inFlightVerificationRef.current = null;
 
     try {
       const activeSession = await authService.getSession();

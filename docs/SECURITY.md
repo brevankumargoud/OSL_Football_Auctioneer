@@ -12,7 +12,11 @@
 
 ## 2. Authorization Boundaries
 
-- **Admin Registry (`public.app_admin_users`):** A user is recognized as an administrator only when their `auth.users.id` exists in `public.app_admin_users` (checked by `is_auction_admin()` in PostgreSQL and `verifyUserAuth()` in `src/server/auth.ts`).
+- **Admin Registry (`public.app_admin_users`):** A user is recognized as an administrator only when their `auth.users.id` exists in `public.app_admin_users` with role `'auction_admin'` or `'super_admin'` (checked by `is_auction_admin()` in PostgreSQL, `verifyAdminStatus()` in `src/lib/supabaseClient.ts`, and `verifyUserAuth()` in `src/server/auth.ts`).
+- **Session Initialization & Transient Failures (`AuthContext.tsx` / `ProtectedRoute.tsx`):**
+  - Concurrent startup verification calls for the same `userId` are deduplicated, and stale asynchronous results are dropped via request ID tracking.
+  - Only verified positive authorization (`isAdmin` or `captainProfile`) is cached for reuse on `TOKEN_REFRESHED`; denials and transient RPC/network errors are never cached.
+  - Transient RPC/database/network errors during verification transition to `status = 'error'` (recoverable **Retry Verification** screen in `ProtectedRoute.tsx`) rather than collapsing into `authenticated_non_admin` (`ADMINISTRATOR ACCESS DENIED`). Genuine unauthorized users remain blocked.
 - **Server-Side API Enforcement:** Every mutating `/api/*` endpoint calls `verifyUserAuth(authHeader)`:
   - Missing/invalid JWT → `401 Unauthorized`
   - Valid JWT without `app_admin_users` membership → `403 Forbidden`
