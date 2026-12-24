@@ -23,15 +23,17 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({
     return (
       <div className="min-h-screen bg-[#101418] text-[#F4F5F0] flex flex-col items-center justify-center p-6 text-center select-none">
         <div className="relative mb-6">
-          <div className="w-16 h-16 rounded-2xl bg-surface-card border border-surface-border flex items-center justify-center shadow-[0_0_30px_rgba(199,243,107,0.15)]">
-            <span className="material-symbols-outlined text-3xl text-accent animate-spin">
-              progress_activity
-            </span>
+          <div className="relative w-16 h-16 rounded-full shadow-[0_0_30px_rgba(199,243,107,0.2)] overflow-hidden">
+            <img
+              src="/fc-rgukt-ongole-logo.png"
+              alt="Football Club RGUKT Ongole Logo"
+              className="w-full h-full rounded-full object-cover"
+            />
           </div>
         </div>
         <div className="flex flex-col items-center gap-1.5">
-          <span className="font-headline text-xl uppercase tracking-widest text-primary font-bold">
-            OSL AUCTION ENGINE
+          <span className="font-headline text-xl tracking-widest text-primary font-bold">
+            OSL Auctioneer
           </span>
           <span className="font-mono text-xs text-on-surface-muted uppercase tracking-wider">
             Verifying Account Authorization...

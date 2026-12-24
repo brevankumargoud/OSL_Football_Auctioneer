@@ -60,3 +60,51 @@
 - Implemented `PERF-01`–`PERF-08`, `PERF-11`–`PERF-12`, `PERF-14`; prepared `database/migrations/022_performance_indexes.sql` (`PERF-10`); documented manual region check (`PERF-09`) and deferred squad bid lazy-load (`PERF-13`).
 - Collapsed **10-request** draw/sold/unsold/player-CRUD flows → **1 request**, **2-request** bid/undo flows → **1 request**, **9-request** bootstrap/refresh → **1 request (`GET /api/bootstrap`)**, and `/login` mount requests → **0**.
 - Full details: [performance-optimization-results.md](performance-optimization-results.md).
+
+
+---
+
+## Auction Completion UX, Official Branding & DB Overload Fix (2026-12-24)
+
+### Root Cause of `osl_calculate_combined_reserve` Error
+- `database/migrations/020_pool_a_exact_allocation_and_reserve_fix.sql` created:
+  `osl_calculate_combined_reserve(INT, INT, INT, INT, NUMERIC, NUMERIC, TEXT DEFAULT NULL)` (7 args).
+- `database/migrations/021_phase_aware_reserve_lifecycle.sql` ran `CREATE OR REPLACE FUNCTION` with an 8th parameter (`p_session_stage TEXT DEFAULT NULL`), which in PostgreSQL added an **overloaded** 8-arg function instead of replacing the 7-arg function.
+- `osl_record_bid` and `osl_mark_lot_sold` were updated in migration `021` to pass 8 args, so they resolved cleanly.
+- `osl_update_squad_composition` (defined in migration `020`) was **not** updated in `021` and continued calling `osl_calculate_combined_reserve(..., NULL)` with 7 args (where the 7th arg is untyped `NULL` / `unknown`). Both the 7-arg and 8-arg overloads matched equally, throwing `is not unique`.
+
+### Implementation Summary
+- **Asset Processing:** Cropped the supplied `1080×1688` logo image to a centered `1080×1080` square (`X=0, Y=336`) and exported `public/fc-rgukt-ongole-logo.png` (`512×512`) and `public/favicon.png` (`128×128`).
+- **UI Changes:**
+  - `index.html`: Exact title `OSL Auctioneer`, favicon, and apple-touch-icon.
+  - `src/components/Header.tsx`: Official crest beside `OSL Auctioneer`; updated Sign Out tooltip.
+  - `src/components/ProtectedRoute.tsx`: Official crest + `OSL Auctioneer`.
+  - `src/screens/LoginPage.tsx`: Official crest + `OSL Auctioneer`.
+  - `src/components/CaptainLayout.tsx`: Official crest beside `OSL TEAMS PORTAL`.
+  - `src/server/router.ts`: Health check service string updated to `OSL Auctioneer Backend API`.
+  - `src/screens/LiveAuctionRoom.tsx`: Full-screen `AUCTION COMPLETED` hero view when `isAuctionFinished` is true, with `View Teams` CTA linking to `/teams`; removed old compact banner.
+- **Database Migration Prepared (Not Applied):**
+  - `database/migrations/023_fix_combined_reserve_overload.sql` drops the obsolete 7-arg overload and updates `public.osl_update_squad_composition` to call the 8-arg phase-aware `public.osl_calculate_combined_reserve` with explicit `NULL::TEXT` and `v_session.active_stage::TEXT`.
+
+
+---
+
+## Upcoming Auction Setup Isolation & Highest Bidder Logo (2026-12-24)
+
+- **Coupling Root Cause:** `public.team_purse_balances` and `handleGetSquadMembers` read live mutable fields from `public.teams`, and `AuctionSetup.tsx` bound directly to active-session `state.teams`.
+- **Snapshot Solution (`024_session_snapshot_isolation.sql`):**
+  - Immutable `team_name`, `short_code`, `captain_name`, `captain_role`, `captain_photo_path`, `logo_path` columns added to `public.session_teams`.
+  - `team_purse_balances` view updated to read from `st.*` snapshots.
+  - Setup pool defaults added to `public.auction_setup_settings`.
+  - `osl_remove_team` and `osl_update_team_logo` protect snapshot-referenced logos and allow safe removal from upcoming setup without breaking active/historical sessions.
+  - `osl_create_and_start_session` atomically validates and snapshots the entire upcoming config into a new session.
+- **UI:** Removed `Excluded / Historical Teams` + `Restore` from `AuctionSetup.tsx`, isolated team edits to `loadUpcomingTeams()`, and added active-session `TeamLogo` beside `Bidding Team:` on `/live`.
+
+
+---
+
+# Bug Fix — Manual Bid ₹1 Minimum Increment (2026-12-24)
+
+- **Root cause:** `public.osl_record_bid` in Migration `021` checked `p_amount < (v_lot.current_bid + v_pool_config.min_bid_increment)` (rejecting bids below `current_bid + ₹500`). Frontend validation already allowed `> current_bid`.
+- **Fix:** Prepared `database/migrations/025_allow_one_rupee_manual_bid_increment.sql` changing the check to `p_amount < (v_lot.current_bid + 1.00)` while preserving `FOR UPDATE` locking, exact Pool A allocation, phase-aware combined reserve check, and quick-bid `+₹500` / `+₹1,000` buttons.
+- **UI:** Updated `LiveAuctionRoom.tsx` validation message to state the exact minimum valid bid (`currentBid + 1`).

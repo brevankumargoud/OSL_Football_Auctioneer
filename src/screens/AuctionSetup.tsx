@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
 import { useAuth } from '../context/AuthContext';
@@ -56,7 +56,6 @@ export const AuctionSetup: React.FC = () => {
     createAndStartNewSession,
     emergencyRemoveStagedPlayers,
     updateSessionInitialPurse,
-    refreshData,
   } = useAuction();
   const { isAdmin, session } = useAuth();
   const { showSuccess, showError } = useToast();
@@ -116,24 +115,38 @@ export const AuctionSetup: React.FC = () => {
   const [uploadingLogoTeamId, setUploadingLogoTeamId] = useState<string | null>(null);
   const [removingTeam, setRemovingTeam] = useState<Team | null>(null);
   const [isRemovingTeam, setIsRemovingTeam] = useState(false);
-  const [inactiveTeams, setInactiveTeams] = useState<DbTeam[]>([]);
-  const [restoringTeamId, setRestoringTeamId] = useState<string | null>(null);
+  const [upcomingTeams, setUpcomingTeams] = useState<Team[]>([]);
 
-  const loadInactiveTeams = () => {
-    if (!isAdmin) return;
+  const loadUpcomingTeams = useCallback(() => {
     teamService
-      .getTeams(true)
-      .then((all) => {
-        setInactiveTeams(all.filter((t) => t.is_active === false));
+      .getTeams(false)
+      .then((rows) => {
+        const mapped: Team[] = rows.map((t: DbTeam) => ({
+          id: t.id,
+          name: t.name,
+          shortCode: t.short_code,
+          captainName: t.captain_name,
+          captainRole: t.captain_role,
+          captainPhotoPath: t.captain_photo_path || null,
+          captainPhotoUrl: resolvePlayerPhotoUrl(t.captain_photo_path, null),
+          logoPath: t.logo_path || null,
+          logoUrl: resolvePlayerPhotoUrl(t.logo_path, null) || undefined,
+          isActive: t.is_active !== false,
+          initialPurse: setupInitialPurse,
+          spentPurse: 0,
+          remainingPurse: setupInitialPurse,
+          squadCount: 0,
+        }));
+        setUpcomingTeams(mapped);
       })
       .catch(() => {
-        // Non-blocking if migration 019 has not been applied yet
+        // Fallback to empty if API temporarily unreachable
       });
-  };
+  }, [setupInitialPurse]);
 
   useEffect(() => {
-    loadInactiveTeams();
-  }, [isAdmin, state.teams.length]);
+    loadUpcomingTeams();
+  }, [loadUpcomingTeams, activeSession?.id]);
 
   // Captain photograph upload & login provisioning state
   const [uploadingCaptainTeamId, setUploadingCaptainTeamId] = useState<string | null>(null);
@@ -171,7 +184,7 @@ export const AuctionSetup: React.FC = () => {
     setUploadingCaptainTeamId(team.id);
     try {
       await teamService.uploadCaptainPhoto(team.id, file);
-      await refreshData();
+      loadUpcomingTeams();
       showSuccess(`Captain photograph updated for ${team.captainName} (${team.name})!`);
     } catch (err: any) {
       showError(err, 'Failed to upload captain photograph.');
@@ -189,7 +202,7 @@ export const AuctionSetup: React.FC = () => {
     setUploadingLogoTeamId(team.id);
     try {
       await teamService.uploadTeamLogo(team.id, file);
-      await refreshData();
+      loadUpcomingTeams();
       showSuccess(`Team logo updated for ${team.name}!`);
     } catch (err: any) {
       showError(err, 'Failed to upload team logo.');
@@ -202,7 +215,7 @@ export const AuctionSetup: React.FC = () => {
     setUploadingLogoTeamId(team.id);
     try {
       await teamService.removeTeamLogo(team.id);
-      await refreshData();
+      loadUpcomingTeams();
       showSuccess(`Team logo removed for ${team.name}. Showing team initials fallback.`);
     } catch (err: any) {
       showError(err, 'Failed to remove team logo.');
@@ -246,9 +259,8 @@ export const AuctionSetup: React.FC = () => {
       setNewTeamCaptainRole('Forward');
       setNewTeamLogoFile(null);
       setNewTeamLogoPreview(null);
-      await refreshData();
-      loadInactiveTeams();
-      showSuccess(`Team "${trimmedName}" added to participating teams!`);
+      loadUpcomingTeams();
+      showSuccess(`Team "${trimmedName}" added to upcoming auction teams!`);
     } catch (err: any) {
       setAddTeamError(err.message || 'Failed to add team.');
     } finally {
@@ -266,38 +278,14 @@ export const AuctionSetup: React.FC = () => {
         setRemovingTeam(null);
         return;
       }
-      const action = res.result?.action;
-      await refreshData();
-      loadInactiveTeams();
-      showSuccess(
-        action === 'deactivated'
-          ? `"${removingTeam.name}" excluded from upcoming sessions. Historical records preserved.`
-          : `"${removingTeam.name}" removed.`
-      );
+      loadUpcomingTeams();
+      showSuccess(`"${removingTeam.name}" removed from upcoming auction setup.`);
       setRemovingTeam(null);
     } catch (err: any) {
       showError(err, 'Failed to remove team.');
       setRemovingTeam(null);
     } finally {
       setIsRemovingTeam(false);
-    }
-  };
-
-  const handleRestoreTeam = async (team: DbTeam) => {
-    setRestoringTeamId(team.id);
-    try {
-      const res = await teamService.restoreTeam(team.id, activeSession?.id || null);
-      if (!res.success) {
-        showError(res.error || 'Failed to restore team.');
-        return;
-      }
-      await refreshData();
-      loadInactiveTeams();
-      showSuccess(`"${team.name}" restored to participating teams.`);
-    } catch (err: any) {
-      showError(err, 'Failed to restore team.');
-    } finally {
-      setRestoringTeamId(null);
     }
   };
 
@@ -490,7 +478,7 @@ export const AuctionSetup: React.FC = () => {
     }
 
     // Check duplicate team name (case-insensitive, ignoring surrounding whitespace, excluding current team)
-    const isDuplicate = state.teams.some(
+    const isDuplicate = upcomingTeams.some(
       (t) =>
         t.id !== editingTeam.id &&
         t.name.trim().toLowerCase() === trimmedName.toLowerCase()
@@ -501,7 +489,7 @@ export const AuctionSetup: React.FC = () => {
       return;
     }
 
-    const dupCaptainTeam = state.teams.find(
+    const dupCaptainTeam = upcomingTeams.find(
       (t) =>
         t.id !== editingTeam.id &&
         t.captainName.trim().toLowerCase() === trimmedCaptain.toLowerCase()
@@ -540,7 +528,7 @@ export const AuctionSetup: React.FC = () => {
         return;
       }
 
-      await refreshData();
+      loadUpcomingTeams();
       showToast(`Team "${trimmedName}" updated successfully!`);
       setEditingTeam(null);
     } catch (err: any) {
@@ -612,7 +600,7 @@ export const AuctionSetup: React.FC = () => {
       return `Duplicate name: "${trimmed}" already exists in the staged player list. Please enter a unique name.`;
     }
 
-    const dupCaptainTeam = state.teams.find(
+    const dupCaptainTeam = upcomingTeams.find(
       (t) => t.captainName.trim().toLowerCase() === normalized
     );
     if (dupCaptainTeam) {
@@ -885,7 +873,7 @@ export const AuctionSetup: React.FC = () => {
                 Participating Teams
               </h2>
               <span className="font-mono text-xs text-[#8E98A5] bg-[#181E24] px-2 py-0.5 rounded border border-[#242B33]">
-                {state.teams.length} {state.teams.length === 1 ? 'Team' : 'Teams'}
+                {upcomingTeams.length} {upcomingTeams.length === 1 ? 'Team' : 'Teams'}
               </span>
             </div>
             <div className="flex items-center gap-3 flex-wrap">
@@ -914,8 +902,8 @@ export const AuctionSetup: React.FC = () => {
             </div>
           </div>
 
-          <div className={`grid ${getResponsiveTeamGridClass(state.teams.length)} gap-3.5`}>
-            {state.teams.map((team, idx) => {
+          <div className={`grid ${getResponsiveTeamGridClass(upcomingTeams.length)} gap-3.5`}>
+            {upcomingTeams.map((team, idx) => {
               const roleAbbr =
                 team.captainRole === 'Defender'
                   ? 'DEF'
@@ -1096,50 +1084,6 @@ export const AuctionSetup: React.FC = () => {
             })}
           </div>
 
-          {inactiveTeams.length > 0 && isAdmin && (
-            <div className="bg-[#181E24] border border-[#343D48] rounded-lg p-4 mt-1">
-              <div className="flex items-center justify-between mb-2.5">
-                <span className="font-mono text-xs uppercase font-bold text-[#8E98A5]">
-                  Excluded / Historical Teams ({inactiveTeams.length})
-                </span>
-                <span className="font-mono text-[11px] text-[#8E98A5]">
-                  Preserved for past session records; excluded from future auctions
-                </span>
-              </div>
-              <div className="flex flex-wrap gap-2.5">
-                {inactiveTeams.map((t) => (
-                  <div
-                    key={t.id}
-                    className="flex items-center gap-2.5 bg-[#101418] border border-[#343D48] rounded-lg px-3 py-2"
-                  >
-                    <TeamLogo
-                      logoUrl={resolvePlayerPhotoUrl(t.logo_path, null)}
-                      teamName={t.name}
-                      shortCode={t.short_code}
-                      sizeClass="w-8 h-8"
-                      textClass="text-[10px]"
-                    />
-                    <div className="leading-tight">
-                      <div className="font-display text-sm font-bold uppercase text-[#F4F5F0]">
-                        {t.name}
-                      </div>
-                      <div className="font-mono text-[10px] text-[#8E98A5]">
-                        Capt: {t.captain_name}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={restoringTeamId === t.id}
-                      onClick={() => handleRestoreTeam(t)}
-                      className="ml-1 px-2.5 py-1 rounded bg-[#242B33] hover:bg-[#2E3742] border border-[#343D48] hover:border-[#C7F36B]/60 text-[10px] font-mono font-bold uppercase text-[#C7F36B] transition-colors disabled:opacity-50"
-                    >
-                      {restoringTeamId === t.id ? '...' : 'Restore'}
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
         </section>
 
         {/* SECTION B: POOL & BASE PRICE CONFIGURATION */}
@@ -1401,7 +1345,7 @@ export const AuctionSetup: React.FC = () => {
                 const feas = checkPoolAAllocationFeasibility({
                   exactPoolAAllocation: exactPoolAInput && parsedA !== null,
                   requiredPoolAPerTeam: parsedA !== null && Number.isInteger(parsedA) ? parsedA : null,
-                  teamCount: state.teams.length,
+                  teamCount: upcomingTeams.length,
                   totalPoolAPlayers: poolACount,
                 });
                 if (feas.feasible || !feas.message) return null;
@@ -1644,7 +1588,7 @@ export const AuctionSetup: React.FC = () => {
                   check_circle
                 </span>
                 <span className="font-medium text-[#F4F5F0]">
-                  {state.teams.length} {state.teams.length === 1 ? 'Team' : 'Teams'} Configured{' '}
+                  {upcomingTeams.length} {upcomingTeams.length === 1 ? 'Team' : 'Teams'} Configured{' '}
                   <span className="text-[#8E98A5] text-xs font-mono">
                     (₹{setupInitialPurse.toLocaleString('en-IN')} purse configured)
                   </span>
@@ -2229,7 +2173,7 @@ export const AuctionSetup: React.FC = () => {
               Remove {removingTeam.name}?
             </h4>
             <p className="text-sm text-[#8E98A5] mb-5 leading-relaxed">
-              This will remove <strong className="text-[#F4F5F0]">{removingTeam.name}</strong> from upcoming auction participation. If the team has historical auction bids, squads, or accounts, its records will be safely preserved and excluded from future sessions. Removal is blocked if the team is currently in an active live/paused auction.
+              This will remove <strong className="text-[#F4F5F0]">{removingTeam.name}</strong> from the upcoming auction configuration completely. Any active or completed auction sessions preserve their own team snapshot, squad, and financial records.
             </p>
             <div className="flex items-center justify-end gap-3">
               <button

@@ -136,13 +136,15 @@ export const LoginPage: React.FC = () => {
         {/* Top Branding Section */}
         <div className="relative z-10 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-accent flex items-center justify-center text-[#101418] shadow-[0_0_16px_rgba(199,243,107,0.4)]">
-              <span className="material-symbols-outlined text-2xl font-black">sports_soccer</span>
-            </div>
+            <img
+              src="/fc-rgukt-ongole-logo.png"
+              alt="Football Club RGUKT Ongole Logo"
+              className="w-11 h-11 rounded-full object-cover shadow-[0_0_16px_rgba(199,243,107,0.3)] shrink-0"
+            />
             <div>
               <div className="flex items-center gap-2">
-                <span className="font-headline text-xl sm:text-2xl font-extrabold uppercase tracking-wider text-primary">
-                  OSL AUCTION ENGINE
+                <span className="font-headline text-xl sm:text-2xl font-extrabold tracking-wider text-primary">
+                  OSL Auctioneer
                 </span>
                 <span className="hidden sm:inline-block font-mono text-[10px] uppercase tracking-widest text-[#101418] bg-accent font-bold px-2 py-0.5 rounded">
                   OFFICIAL

@@ -131,9 +131,9 @@ export const LiveAuctionRoom: React.FC = () => {
       return;
     }
 
-    if (activeLot.leadingTeamId && amount <= state.currentBid) {
+    if (activeLot.leadingTeamId && amount < state.currentBid + 1) {
       setActionError(
-        `Bid amount must be greater than current bid (₹${state.currentBid.toLocaleString('en-IN')}).`
+        `Bid amount must be at least ₹${(state.currentBid + 1).toLocaleString('en-IN')} (strictly greater than current bid ₹${state.currentBid.toLocaleString('en-IN')}).`
       );
       return;
     }
@@ -357,6 +357,82 @@ export const LiveAuctionRoom: React.FC = () => {
     );
   }
 
+  if (isAuctionFinished) {
+    return (
+      <main className="relative flex-1 min-h-[calc(100vh-4rem)] w-full pt-16 overflow-hidden flex items-center justify-center bg-[#101418]">
+        {/* Subtle football pitch geometry watermark */}
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
+          <svg
+            className="w-full h-full max-w-[1400px] opacity-[0.07]"
+            viewBox="0 0 1200 700"
+            fill="none"
+            xmlns="http://www.w3.org/2000/svg"
+            aria-hidden="true"
+          >
+            <rect x="60" y="40" width="1080" height="620" stroke="#C7F36B" strokeWidth="2" />
+            <line x1="600" y1="40" x2="600" y2="660" stroke="#C7F36B" strokeWidth="2" />
+            <circle cx="600" cy="350" r="110" stroke="#C7F36B" strokeWidth="2" />
+            <circle cx="600" cy="350" r="6" fill="#C7F36B" />
+            <rect x="60" y="190" width="170" height="320" stroke="#C7F36B" strokeWidth="2" />
+            <rect x="970" y="190" width="170" height="320" stroke="#C7F36B" strokeWidth="2" />
+            <rect x="60" y="260" width="60" height="180" stroke="#C7F36B" strokeWidth="2" />
+            <rect x="1080" y="260" width="60" height="180" stroke="#C7F36B" strokeWidth="2" />
+          </svg>
+          <div className="absolute inset-0 bg-[radial-gradient(ellipse_at_center,rgba(199,243,107,0.14)_0%,rgba(16,20,24,0.65)_48%,rgba(16,20,24,0.98)_80%)]" />
+        </div>
+
+        {/* Full-screen centered completion hero */}
+        <section
+          aria-live="polite"
+          className="relative z-10 w-full max-w-3xl mx-auto px-6 py-16 flex flex-col items-center text-center"
+        >
+          {/* Official club crest with subtle neon ring */}
+          <div className="relative mb-8">
+            <div className="absolute -inset-4 rounded-full bg-[#C7F36B]/15 blur-2xl animate-pulse" />
+            <div className="relative w-28 h-28 sm:w-32 sm:h-32 rounded-full ring-2 ring-[#C7F36B]/60 shadow-[0_0_40px_rgba(199,243,107,0.28)] overflow-hidden">
+              <img
+                src="/fc-rgukt-ongole-logo.png"
+                alt="Football Club RGUKT Ongole Logo"
+                className="w-full h-full rounded-full object-cover"
+              />
+            </div>
+            <div className="absolute -bottom-2 -right-2 w-10 h-10 rounded-full bg-[#C7F36B] text-[#101418] border-4 border-[#101418] flex items-center justify-center shadow-[0_0_20px_rgba(199,243,107,0.5)]">
+              <span className="material-symbols-outlined text-xl font-black">emoji_events</span>
+            </div>
+          </div>
+
+          <span className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-[#C7F36B]/10 border border-[#C7F36B]/35 text-[#C7F36B] font-mono text-xs font-bold uppercase tracking-[0.2em] mb-5">
+            <span className="w-2 h-2 rounded-full bg-[#C7F36B]" />
+            <span>{activeSession.season_label || '2025-26 SEASON'} • FINAL WHISTLE</span>
+          </span>
+
+          <h1 className="font-headline text-5xl sm:text-6xl md:text-7xl font-black uppercase tracking-tight text-white leading-[0.95] drop-shadow-[0_0_24px_rgba(199,243,107,0.18)]">
+            AUCTION COMPLETED
+          </h1>
+
+          <p className="mt-5 max-w-xl font-sans text-base sm:text-lg text-on-surface-muted leading-relaxed">
+            {activeSession.title
+              ? `${activeSession.title} has officially concluded. All team rosters, acquisitions, and final purse balances are now locked in.`
+              : 'All pools and bidding rounds have officially concluded. Every team roster and final squad balance is ready to review.'}
+          </p>
+
+          <div className="mt-10 flex flex-col sm:flex-row items-center justify-center gap-4">
+            <Link
+              to="/teams"
+              className="group inline-flex items-center justify-center gap-3 px-9 py-4 rounded-xl bg-[#C7F36B] hover:bg-[#d4f784] text-[#101418] font-headline text-xl font-black uppercase tracking-wider shadow-[0_0_28px_rgba(199,243,107,0.35)] hover:shadow-[0_0_40px_rgba(199,243,107,0.5)] transition-all duration-200 hover:-translate-y-0.5"
+            >
+              <span className="material-symbols-outlined text-2xl">groups</span>
+              <span>View Teams</span>
+              <span className="material-symbols-outlined text-2xl transition-transform duration-200 group-hover:translate-x-1">
+                arrow_forward
+              </span>
+            </Link>
+          </div>
+        </section>
+      </main>
+    );
+  }
+
   return (
     <main className="flex-1 max-w-[1600px] w-full mx-auto px-4 sm:px-6 pt-20 pb-12 flex flex-col gap-6">
       {/* Active Session Title Header Bar */}
@@ -529,24 +605,6 @@ export const LiveAuctionRoom: React.FC = () => {
         </div>
       )}
 
-      {isAuctionFinished && (
-        <div className="bg-surface-card border-2 border-green-accent/60 rounded-xl p-5 flex items-center justify-between gap-4 shadow-lg">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-green-accent/15 border border-green-accent flex items-center justify-center text-green-accent shrink-0">
-              <span className="material-symbols-outlined text-2xl">trophy</span>
-            </div>
-            <div>
-              <span className="font-heading text-2xl font-bold uppercase text-white tracking-wide">
-                Auction Completed
-              </span>
-              <p className="font-mono text-xs text-text-muted mt-0.5">
-                All pools and unsold rounds have concluded. Check Teams &amp; Squads for finalized rosters.
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Top Section: Player Focus / Empty State & Highest Bid (Left) + Auctioneer Controls (Right) */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 xl:gap-6 items-stretch">
         {/* LEFT: Player Focus OR Clean Empty State */}
@@ -617,10 +675,11 @@ export const LiveAuctionRoom: React.FC = () => {
                     <div className="mt-4 flex flex-wrap gap-2.5 items-center justify-center sm:justify-start">
                       <span className={`px-3 py-1.5 rounded-lg text-xs font-mono font-bold flex items-center gap-1.5 ${getPositionBadgeClass(currentLot.role)}`}>
                         <span className="material-symbols-outlined text-sm">sports_soccer</span>
-                        <span>{normalizePosition(currentLot.role)}</span>
-                        {currentLot.roleDetail && (
-                          <span className="opacity-80">({currentLot.roleDetail})</span>
-                        )}
+                        <span>
+                          {normalizePosition(currentLot.role) === 'Goalkeeper'
+                            ? 'Goal Keeper'
+                            : normalizePosition(currentLot.role)}
+                        </span>
                       </span>
 
                       <span className="bg-surface-dark px-3 py-1.5 rounded-lg border border-border-subtle text-text-warm font-mono text-xs flex items-center gap-1.5">
@@ -660,8 +719,6 @@ export const LiveAuctionRoom: React.FC = () => {
                     ? 'POOL B UNSOLD ROUND'
                     : activeStage === 'pool_b'
                     ? 'POOL B'
-                    : activeStage === 'concluded'
-                    ? 'CONCLUDED'
                     : 'POOL A'}
                 </span>
               </div>
@@ -703,8 +760,7 @@ export const LiveAuctionRoom: React.FC = () => {
                   (activeStage === 'pool_a' && remainingPoolA === 0) ||
                   (activeStage === 'pool_a_unsold' && remainingPoolAUnsold === 0) ||
                   (activeStage === 'pool_b' && remainingPoolB === 0) ||
-                  (activeStage === 'pool_b_unsold' && remainingPoolBUnsold === 0) ||
-                  activeStage === 'concluded'
+                  (activeStage === 'pool_b_unsold' && remainingPoolBUnsold === 0)
                 }
                 className="px-8 py-4 bg-accent-lime hover:bg-lime-dim disabled:opacity-40 disabled:cursor-not-allowed text-surface font-heading text-2xl font-black uppercase tracking-wider rounded-xl transition-all shadow-[0_0_20px_rgba(199,243,107,0.3)] flex items-center gap-3 transform active:scale-95"
               >
@@ -723,30 +779,86 @@ export const LiveAuctionRoom: React.FC = () => {
             </div>
           )}
 
-          {/* 3. CURRENT HIGHEST BID DISPLAY */}
-          <div className="bg-surface-card border border-border-subtle rounded-xl p-6 shadow-sm flex flex-col gap-4">
-            <div className="flex items-center justify-between">
-              <span className="font-mono text-xs uppercase tracking-wider text-text-muted font-semibold">
-                Current Highest Bid
-              </span>
-              <span className={`w-2.5 h-2.5 rounded-full ${currentLot ? 'bg-lime-accent animate-pulse' : 'bg-surface-border'}`}></span>
-            </div>
-            <div className="flex items-baseline gap-2">
-              <span className="font-heading text-4xl text-text-muted font-bold">₹</span>
-              <span className="font-heading text-6xl sm:text-7xl font-extrabold text-lime-accent tracking-tight leading-none">
-                {currentLot ? state.currentBid.toLocaleString('en-IN') : '0'}
-              </span>
-            </div>
-            <div className="pt-3 border-t border-border-subtle flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <span className="material-symbols-outlined text-lime-accent text-lg">flag</span>
-                <span className="font-mono text-sm text-text-muted">Bidding Team:</span>
-                <span className="font-heading text-xl sm:text-2xl font-bold uppercase text-text-warm tracking-wide">
-                  {currentLot && state.leadingTeam ? state.leadingTeam : 'Awaiting Opening Bid'}&nbsp;
-                </span>
+          {/* 3. UNIFIED CURRENT HIGHEST BID & LEADING TEAM CARD */}
+          {(() => {
+            const hasLeadingBid = Boolean(currentLot && state.leadingTeam);
+            const highestBiddingTeam =
+              currentLot && (activeLot?.leadingTeamId || state.leadingTeam)
+                ? state.teams.find(
+                    (t) =>
+                      (activeLot?.leadingTeamId && t.id === activeLot.leadingTeamId) ||
+                      (state.leadingTeam && t.name === state.leadingTeam)
+                  )
+                : undefined;
+
+            return (
+              <div className="bg-surface-card border border-border-subtle rounded-xl p-5 sm:p-6 shadow-sm">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-5 sm:gap-6">
+                  {/* Left Section: Leading Bidding Team & Circular Logo */}
+                  <div className="flex items-center gap-4 sm:max-w-[56%] min-w-0">
+                    {hasLeadingBid ? (
+                      <>
+                        <TeamLogo
+                          logoUrl={highestBiddingTeam?.logoUrl}
+                          teamName={highestBiddingTeam?.name || state.leadingTeam!}
+                          shortCode={highestBiddingTeam?.shortCode}
+                          sizeClass="w-20 h-20 sm:w-24 sm:h-24"
+                          roundedClass="rounded-full"
+                          textClass="text-xl"
+                          className="border border-lime-accent/30 bg-surface-dark/80 shadow-md"
+                        />
+                        <div className="flex flex-col gap-1 min-w-0">
+                          <span className="font-mono text-[11px] uppercase tracking-wider text-text-muted font-semibold flex items-center gap-1.5">
+                            <span className="material-symbols-outlined text-lime-accent text-sm shrink-0">
+                              flag
+                            </span>
+                            <span>Leading Team</span>
+                          </span>
+                          <span className="font-heading text-2xl sm:text-3xl font-extrabold uppercase text-text-warm tracking-wide leading-tight break-words">
+                            {state.leadingTeam}
+                          </span>
+                        </div>
+                      </>
+                    ) : (
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="w-20 h-20 sm:w-24 sm:h-24 rounded-full bg-surface-dark border border-border-subtle flex items-center justify-center text-text-muted shrink-0">
+                          <span className="material-symbols-outlined text-3xl opacity-60">flag</span>
+                        </div>
+                        <div className="flex flex-col gap-1 min-w-0">
+                          <span className="font-mono text-[11px] uppercase tracking-wider text-text-muted font-semibold">
+                            Leading Team
+                          </span>
+                          <span className="font-heading text-xl sm:text-2xl font-bold uppercase text-text-muted tracking-wide leading-tight">
+                            Awaiting Opening Bid
+                          </span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Right Section: Current Highest Bid Amount */}
+                  <div className="pt-4 border-t border-border-subtle sm:pt-0 sm:border-t-0 sm:border-l sm:pl-6 flex flex-col sm:items-end gap-2 min-w-0 shrink-0">
+                    <div className="flex items-center gap-2">
+                      <span
+                        className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                          currentLot ? 'bg-lime-accent animate-pulse' : 'bg-surface-border'
+                        }`}
+                      ></span>
+                      <span className="font-mono text-xs uppercase tracking-wider text-text-muted font-semibold">
+                        Current Highest Bid
+                      </span>
+                    </div>
+                    <div className="flex items-baseline gap-2">
+                      <span className="font-heading text-3xl sm:text-4xl text-text-muted font-bold">₹</span>
+                      <span className="font-heading text-5xl sm:text-6xl xl:text-7xl font-extrabold text-lime-accent tracking-tight leading-none">
+                        {currentLot ? state.currentBid.toLocaleString('en-IN') : '0'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
+            );
+          })()}
         </div>
 
         {/* RIGHT: 4. AUCTIONEER CONTROLS */}

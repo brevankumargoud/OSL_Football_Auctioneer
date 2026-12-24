@@ -62,3 +62,49 @@ Full evidence and sequence diagrams live in [performance-audit.md](engineering-n
 - **SQL & query fixes:** Filter `players` by `session_id` and parallelize `handleGetPlayers` queries; evaluate composite indexes via `EXPLAIN ANALYZE` in Phase 2.
 - **Frontend rendering hygiene:** Gate `AuctionProvider` fetch on authentication (skip on `/login`), memoize `AuctionContext` value and `LiveAuctionRoom` derived arrays/maps.
 - **Instrumentation:** Lightweight `Server-Timing` header (`auth`, `db`, `total`) + structured JSON timing logs + dev `performance.mark/measure` hooks.
+
+
+---
+
+# Design — Auction Completion UX, Official Branding & DB Overload Fix (2026-12-24)
+
+## 1. Full-Screen Completion View (`src/screens/LiveAuctionRoom.tsx`)
+- Uses the existing authoritative guard `const isAuctionFinished = activeStage === 'concluded' || activeSession?.status === 'completed';`.
+- Returns a full-viewport (`min-h-[calc(100vh-4rem)]`) hero layout after the draft/no-session guard, removing the old compact banner.
+- Visual elements: subtle inline SVG pitch markings, radial neon-green (`#C7F36B`) glow, official club crest with subtle pulse, trophy badge, `AUCTION COMPLETED` heading, session-aware supporting copy, and a `Link` button to `/teams`.
+- Does not introduce any new completion flag or alter `AuctionContext` state restoration.
+
+## 2. Official Branding & Assets (`public/`, `index.html`, `src/components/Header.tsx`)
+- Source image (`1080×1688`) was center-cropped around the non-black crest bounding box (`X=0, Y=336, Side=1080`) into:
+  - `public/fc-rgukt-ongole-logo.png` (`512×512` PNG)
+  - `public/favicon.png` (`128×128` PNG)
+- `index.html` sets `<title>OSL Auctioneer</title>`, `<link rel="icon" type="image/png" href="/favicon.png" />`, and `<link rel="apple-touch-icon" href="/fc-rgukt-ongole-logo.png" />`.
+- Updated `Header.tsx`, `LoginPage.tsx`, `ProtectedRoute.tsx`, and `CaptainLayout.tsx` to render `/fc-rgukt-ongole-logo.png` with `object-contain` and circular framing.
+
+## 3. Root Cause & DB Fix (`database/migrations/023_fix_combined_reserve_overload.sql`)
+- **Root Cause:** Migration `020` created a 7-arg `osl_calculate_combined_reserve(..., p_active_lot_pool TEXT DEFAULT NULL)`. Migration `021` ran `CREATE OR REPLACE FUNCTION` with an 8th parameter (`p_session_stage TEXT DEFAULT NULL`), which in PostgreSQL **creates an overload** instead of replacing the 7-arg function. `osl_record_bid` and `osl_mark_lot_sold` were updated in `021` to pass 8 args, but `osl_update_squad_composition` (from `020`) kept calling it with 7 args where arg 7 is untyped `NULL` (`unknown`), matching both overloads equally.
+- **Fix:** Migration `023` drops the obsolete 7-arg overload (`DROP FUNCTION IF EXISTS public.osl_calculate_combined_reserve(INT, INT, INT, INT, NUMERIC, NUMERIC, TEXT);`) and updates `public.osl_update_squad_composition` to pass all 8 args explicitly (`NULL::TEXT, v_session.active_stage::TEXT`), ensuring both unambiguous resolution and phase-aware reserve consistency.
+
+
+---
+
+# Design — Upcoming Auction Setup Isolation & Snapshot Architecture (2026-12-24)
+
+## Root Cause of Coupling
+- `public.session_teams` stored only `(session_id, team_id, added_at)`.
+- `public.team_purse_balances` joined `session_teams` to mutable `public.teams` for name, short code, captain, captain photo, and logo.
+- `handleGetSquadMembers` joined `team:teams(...)` directly.
+- `AuctionSetup.tsx` read `state.teams` (active session) and called `refreshData()` after team edits, and displayed an `Excluded / Historical Teams` section with `Restore`.
+
+## New Ownership Boundaries
+| Scope | Source of Truth |
+|---|---|
+| **Upcoming Auction Setup (`/setup`)** | `public.teams` (`is_active = true`), `public.staging_players`, `public.auction_setup_settings` (incl. `pool_a/b_base_price`, `pool_a/b_min_increment`) |
+| **Active & Completed Sessions (`/live`, `/teams`, `/history`)** | `public.auction_sessions`, `public.session_teams` (**immutable snapshot columns**), session-scoped `public.players`, `public.pool_configurations`, `public.team_squad_members`, `public.purse_ledger`, `public.auction_lots`, `public.bids` |
+
+## Migration `024_session_snapshot_isolation.sql`
+- Adds immutable snapshot columns to `public.session_teams` and backfills existing rows.
+- Updates `public.team_purse_balances` view to read strictly from `st.*` snapshot columns.
+- Adds setup-level pool defaults to `public.auction_setup_settings`.
+- Updates `osl_update_team_logo` and `osl_remove_team` to protect logos referenced by any `session_teams` snapshot and allow removing teams from upcoming setup without affecting active/historical sessions.
+- Updates `osl_create_and_start_session` to atomically snapshot all upcoming config into the new session in a single PostgreSQL transaction.
