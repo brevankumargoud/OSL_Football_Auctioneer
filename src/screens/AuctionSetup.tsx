@@ -590,7 +590,7 @@ export const AuctionSetup: React.FC = () => {
         {
           poolName: 'Pool B',
           basePrice: priceB,
-          minBidIncrement: cfgB ? Number(cfgB.min_bid_increment) : 500,
+          minBidIncrement: cfgB ? Number(cfgB.min_bid_increment) : 200,
         },
         {
           poolName: 'Unsold Final',

@@ -1690,6 +1690,52 @@ async function handleRemoveTeamLogo(teamId, authHeader) {
 // src/server/routes/captainRoutes.ts
 import { z as z3 } from "zod";
 var uuidRegex3 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isDuplicateEmailError(err) {
+  if (!err) return false;
+  const code = String(err.code || "").toLowerCase();
+  const msg = String(err.message || "").toLowerCase();
+  return code === "email_exists" || err.status === 422 || msg.includes("already been registered") || msg.includes("already exists") || msg.includes("duplicate key");
+}
+async function findAuthUserIdByEmail(normalizedEmail) {
+  const { data: capRow } = await serverSupabase.from("app_captain_users").select("user_id").ilike("email", normalizedEmail).maybeSingle();
+  if (capRow?.user_id) {
+    return capRow.user_id;
+  }
+  const perPage = 200;
+  for (let page = 1; page <= 25; page++) {
+    const { data, error } = await serverSupabase.auth.admin.listUsers({ page, perPage });
+    if (error || !data?.users?.length) {
+      return null;
+    }
+    const matched = data.users.find(
+      (u) => (u.email || "").trim().toLowerCase() === normalizedEmail
+    );
+    if (matched?.id) {
+      return matched.id;
+    }
+    if (data.users.length < perPage) {
+      return null;
+    }
+  }
+  return null;
+}
+async function checkAdminUserConflict(userId) {
+  const { data: adminConflict } = await serverSupabase.from("app_admin_users").select("user_id").eq("user_id", userId).maybeSingle();
+  return Boolean(adminConflict);
+}
+async function findActiveTeamConflict(userId, normalizedEmail, targetTeamId) {
+  const [{ data: byUser }, { data: byEmail }] = await Promise.all([
+    serverSupabase.from("app_captain_users").select("team_id, teams!inner(id, name, is_active)").eq("user_id", userId).neq("team_id", targetTeamId).maybeSingle(),
+    serverSupabase.from("app_captain_users").select("team_id, teams!inner(id, name, is_active)").ilike("email", normalizedEmail).neq("team_id", targetTeamId).maybeSingle()
+  ]);
+  for (const row of [byUser, byEmail]) {
+    const teamRel = Array.isArray(row?.teams) ? row.teams[0] : row?.teams;
+    if (teamRel?.is_active === true) {
+      return teamRel.name || "another active team";
+    }
+  }
+  return null;
+}
 var provisionCaptainSchema = z3.object({
   teamId: z3.string().regex(uuidRegex3, "Valid teamId UUID is required."),
   email: z3.string().trim().email("A valid email address is required."),
@@ -1774,48 +1820,115 @@ async function handleProvisionCaptain(rawBody, authHeader) {
       return { status: 404, body: { error: "Team not found." } };
     }
     const { data: existingCap } = await serverSupabase.from("app_captain_users").select("user_id, email").eq("team_id", teamId).maybeSingle();
+    const captainAuthPayload = {
+      email: normalizedEmail,
+      password,
+      email_confirm: true,
+      app_metadata: { role: "captain", team_id: team.id },
+      user_metadata: { captain_name: team.captain_name, team_name: team.name }
+    };
+    const reusePreviousSessionUser = async () => {
+      const existingUserId = await findAuthUserIdByEmail(normalizedEmail);
+      if (!existingUserId) {
+        return {
+          error: {
+            status: 400,
+            message: "An account with this email already exists, but could not be located for reassignment."
+          }
+        };
+      }
+      if (await checkAdminUserConflict(existingUserId)) {
+        return {
+          error: {
+            status: 409,
+            message: "Cannot assign an administrator account as a team captain."
+          }
+        };
+      }
+      const activeTeamName = await findActiveTeamConflict(
+        existingUserId,
+        normalizedEmail,
+        team.id
+      );
+      if (activeTeamName) {
+        return {
+          error: {
+            status: 409,
+            message: `This email is already assigned to active team "${activeTeamName}" in the current setup.`
+          }
+        };
+      }
+      const { data: reassigned, error: reassignErr } = await serverSupabase.auth.admin.updateUserById(
+        existingUserId,
+        captainAuthPayload
+      );
+      if (reassignErr || !reassigned?.user) {
+        return {
+          error: {
+            status: 400,
+            message: reassignErr?.message || "Failed to update existing captain Auth account."
+          }
+        };
+      }
+      return { userId: reassigned.user.id };
+    };
     let userId;
     if (existingCap?.user_id) {
       const { data: updated, error: updateErr } = await serverSupabase.auth.admin.updateUserById(
         existingCap.user_id,
-        {
-          email: normalizedEmail,
-          password,
-          email_confirm: true,
-          app_metadata: { role: "captain", team_id: team.id },
-          user_metadata: { captain_name: team.captain_name, team_name: team.name }
-        }
+        captainAuthPayload
       );
       if (updateErr || !updated?.user) {
-        return {
-          status: 400,
-          body: { error: updateErr?.message || "Failed to update captain Auth account." }
-        };
+        if (isDuplicateEmailError(updateErr)) {
+          const reused = await reusePreviousSessionUser();
+          if (reused.error || !reused.userId) {
+            return {
+              status: reused.error?.status || 400,
+              body: { error: reused.error?.message || "Failed to reuse captain Auth account." }
+            };
+          }
+          userId = reused.userId;
+        } else {
+          return {
+            status: 400,
+            body: { error: updateErr?.message || "Failed to update captain Auth account." }
+          };
+        }
+      } else {
+        userId = updated.user.id;
       }
-      userId = updated.user.id;
     } else {
-      const { data: created, error: createErr } = await serverSupabase.auth.admin.createUser({
-        email: normalizedEmail,
-        password,
-        email_confirm: true,
-        app_metadata: { role: "captain", team_id: team.id },
-        user_metadata: { captain_name: team.captain_name, team_name: team.name }
-      });
+      const { data: created, error: createErr } = await serverSupabase.auth.admin.createUser(
+        captainAuthPayload
+      );
       if (createErr || !created?.user) {
-        return {
-          status: 400,
-          body: { error: createErr?.message || "Failed to create captain Auth account." }
-        };
+        if (isDuplicateEmailError(createErr)) {
+          const reused = await reusePreviousSessionUser();
+          if (reused.error || !reused.userId) {
+            return {
+              status: reused.error?.status || 400,
+              body: { error: reused.error?.message || "Failed to reuse captain Auth account." }
+            };
+          }
+          userId = reused.userId;
+        } else {
+          return {
+            status: 400,
+            body: { error: createErr?.message || "Failed to create captain Auth account." }
+          };
+        }
+      } else {
+        userId = created.user.id;
       }
-      userId = created.user.id;
     }
-    const { data: adminConflict } = await serverSupabase.from("app_admin_users").select("user_id").eq("user_id", userId).maybeSingle();
-    if (adminConflict) {
+    if (await checkAdminUserConflict(userId)) {
       return {
         status: 409,
         body: { error: "Cannot assign an administrator account as a team captain." }
       };
     }
+    await serverSupabase.from("app_captain_users").delete().eq("user_id", userId).neq("team_id", team.id);
+    await serverSupabase.from("app_captain_users").delete().ilike("email", normalizedEmail).neq("team_id", team.id);
     const { error: upsertErr } = await serverSupabase.from("app_captain_users").upsert(
       {
         user_id: userId,
