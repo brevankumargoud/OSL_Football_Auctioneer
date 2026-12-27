@@ -597,9 +597,6 @@ export const LiveAuctionRoom: React.FC = () => {
                       </span>
                     </div>
                   )}
-                  <span className="absolute top-2.5 left-2.5 bg-surface-dark/90 backdrop-blur border border-border-subtle font-mono text-[10px] uppercase font-bold text-lime-accent px-2 py-0.5 rounded shadow">
-                    ACTIVE BLOCK
-                  </span>
                 </div>
 
                 {/* PLAYER INFORMATION: Reorganized to balance with the large image */}
@@ -609,7 +606,7 @@ export const LiveAuctionRoom: React.FC = () => {
                       <span className="font-mono text-xs uppercase tracking-wider text-lime-accent font-semibold">
                         {state.activePool === 'Unsold'
                           ? 'Final Unsold Clearance'
-                          : `Candidate Player • ${currentLot.pool}`}
+                          : `Candidate Player`}
                       </span>
                       {currentLot.dept && (
                         <span className="font-mono text-xs text-text-muted px-2 py-0.5 rounded bg-surface-dark border border-border-subtle">
