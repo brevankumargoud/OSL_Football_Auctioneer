@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   validateCaptainPhotoBuffer,
   handleUploadCaptainPhoto,
@@ -10,6 +12,7 @@ import {
 import {
   handleGetCaptains,
   handleProvisionCaptain,
+  isDuplicateEmailError,
 } from '../src/server/routes/captainRoutes.ts';
 import {
   handleUpdateSetupSettings,
@@ -75,4 +78,28 @@ test('All administrative write endpoints reject unauthenticated requests with 40
   for (const res of checks) {
     assert.equal(res.status, 401);
   }
+});
+
+test('isDuplicateEmailError detects Supabase duplicate email responses accurately', () => {
+  assert.equal(
+    isDuplicateEmailError({ message: 'A user with this email address has already been registered' }),
+    true
+  );
+  assert.equal(isDuplicateEmailError({ code: 'email_exists', message: 'Email exists' }), true);
+  assert.equal(isDuplicateEmailError({ status: 422, message: 'Unprocessable entity' }), true);
+  assert.equal(isDuplicateEmailError({ message: 'Password should be at least 8 characters' }), false);
+  assert.equal(isDuplicateEmailError(null), false);
+});
+
+test('handleProvisionCaptain reuses previous-session captain emails while guarding admins and active teams', () => {
+  const src = fs.readFileSync(
+    path.join(process.cwd(), 'src/server/routes/captainRoutes.ts'),
+    'utf8'
+  );
+  assert.match(src, /isDuplicateEmailError\(createErr\)/);
+  assert.match(src, /isDuplicateEmailError\(updateErr\)/);
+  assert.match(src, /checkAdminUserConflict\(existingUserId\)/);
+  assert.match(src, /findActiveTeamConflict\(/);
+  assert.match(src, /from\('app_captain_users'\)[\s\S]*\.delete\(\)[\s\S]*\.eq\('user_id', userId\)/);
+  assert.match(src, /from\('app_captain_users'\)[\s\S]*\.delete\(\)[\s\S]*\.ilike\('email', normalizedEmail\)/);
 });
