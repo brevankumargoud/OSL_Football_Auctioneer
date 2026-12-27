@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { useAuction } from '../context/AuctionContext';
-import { useToast } from '../context/ToastContext';
 import { normalizePosition, getPositionBadgeClass } from '../utils/positionUtils';
 import { resolvePlayerPhotoUrl } from '../lib/storageService';
 import { Modal } from '../components/Modal';
@@ -33,7 +32,6 @@ export const LiveAuctionRoom: React.FC = () => {
     poolBUnsoldQueue,
   } = useAuction();
 
-  const { showSuccess, showError } = useToast();
   const [isDrawing, setIsDrawing] = useState<boolean>(false);
   const [isSettling, setIsSettling] = useState<boolean>(false);
   const [isSubmittingBid, setIsSubmittingBid] = useState<boolean>(false);
@@ -114,33 +112,25 @@ export const LiveAuctionRoom: React.FC = () => {
     }
   }, [currentLot?.id, activeLot?.leadingTeamId, activeLot?.basePrice, state.currentBid]);
 
-  // Authoritative database bid recording handler (used by both quick +500/+1000 and manual input)
-  const submitTeamBid = async (teamId: string, teamName: string, amount: number) => {
+  // Authoritative database bid recording handler (used by quick bids and manual input)
+  // Pool A: +₹500 / +₹1,000 | Pool B: +₹200 / +₹500
+  const submitTeamBid = async (teamId: string, amount: number) => {
     if (!currentLot || !activeLot || isSubmittingBid || isUndoingBid || isSettling) return;
-    setActionError(null);
 
     if (!Number.isFinite(amount) || amount <= 0) {
-      setActionError('Please enter a valid positive bid amount.');
       return;
     }
 
     if (!activeLot.leadingTeamId && amount < activeLot.basePrice) {
-      setActionError(
-        `Opening bid must be at least the base price (₹${activeLot.basePrice.toLocaleString('en-IN')}).`
-      );
       return;
     }
 
     if (activeLot.leadingTeamId && amount < state.currentBid + 1) {
-      setActionError(
-        `Bid amount must be at least ₹${(state.currentBid + 1).toLocaleString('en-IN')} (strictly greater than current bid ₹${state.currentBid.toLocaleString('en-IN')}).`
-      );
       return;
     }
 
     const teamObj = state.teams.find((t) => t.id === teamId);
     if (!teamObj) {
-      setActionError(`Could not find matching franchise for "${teamName}".`);
       return;
     }
 
@@ -157,7 +147,6 @@ export const LiveAuctionRoom: React.FC = () => {
     });
 
     if (!eligibility.isEligible) {
-      setActionError(eligibility.reason || `${teamObj.name} is not financially eligible for this bid.`);
       return;
     }
 
@@ -165,10 +154,8 @@ export const LiveAuctionRoom: React.FC = () => {
     try {
       dispatch({ type: 'SELECT_BIDDING_TEAM', payload: teamObj.name });
       await recordBid(activeLot.id, teamObj.id, amount);
-      showFeedback(`Bid recorded: ₹${amount.toLocaleString('en-IN')} by ${teamObj.name}`);
     } catch (err: any) {
       console.error('Failed to record bid to database:', err);
-      setActionError(err.message || 'Failed to record bid to database.');
     } finally {
       setIsSubmittingBid(false);
     }
@@ -179,7 +166,6 @@ export const LiveAuctionRoom: React.FC = () => {
     if (!currentLot || !activeLot) return;
     const numeric = parseInt(bidInputValue.replace(/,/g, ''), 10);
     if (isNaN(numeric) || numeric <= 0) {
-      setActionError('Please enter a valid positive bid amount.');
       return;
     }
 
@@ -187,58 +173,33 @@ export const LiveAuctionRoom: React.FC = () => {
       (t) => t.name === state.selectedBiddingTeam || t.id === state.selectedBiddingTeam
     );
     if (!targetTeam) {
-      setActionError(`Could not find matching franchise for "${state.selectedBiddingTeam}".`);
       return;
     }
 
-    await submitTeamBid(targetTeam.id, targetTeam.name, numeric);
+    await submitTeamBid(targetTeam.id, numeric);
   };
 
   const handleUndoLastBid = async () => {
     if (!currentLot || !activeLot || state.currentLotBids.length === 0 || isUndoingBid || isSubmittingBid || isSettling) {
       return;
     }
-    setActionError(null);
     setIsUndoingBid(true);
     try {
-      const res = await undoLastBid(activeLot.id);
-      const undoneAmt = Number(res?.result?.undone_amount ?? 0);
-      showFeedback(
-        undoneAmt > 0
-          ? `Reversed last bid (₹${undoneAmt.toLocaleString('en-IN')}).`
-          : 'Last bid reversed.'
-      );
+      await undoLastBid(activeLot.id);
     } catch (err: any) {
       console.error('Failed to undo last bid:', err);
-      setActionError(err.message || 'Failed to undo last bid.');
     } finally {
       setIsUndoingBid(false);
     }
   };
 
-  const setActionError = (msg: string | null) => {
-    if (msg) showError(msg);
-  };
-  const setDrawError = (msg: string | null) => {
-    if (msg) showError(msg);
-  };
-  const showFeedback = (msg: string) => {
-    showSuccess(msg);
-  };
-
   // Authoritative database player draw handler
   const handleDrawNextPlayer = async () => {
     setIsDrawing(true);
-    setDrawError(null);
-    setActionError(null);
     try {
-      const drawn = await drawNextPlayer();
-      showFeedback(
-        `Lot #${drawn.lotNumber} drawn: ${drawn.player?.name} (Base: ₹${drawn.basePrice.toLocaleString('en-IN')})`
-      );
+      await drawNextPlayer();
     } catch (err: any) {
       console.error('Failed to draw next player:', err);
-      setDrawError(err.message || 'Failed to draw next player.');
     } finally {
       setIsDrawing(false);
     }
@@ -249,7 +210,6 @@ export const LiveAuctionRoom: React.FC = () => {
     if (!modalAction || !currentLot || !activeLot || isSettling) return;
 
     setIsSettling(true);
-    setActionError(null);
     try {
       if (modalAction === 'SOLD') {
         if (!activeLot.leadingTeamId || !activeLot.leadingTeamName) {
@@ -257,20 +217,13 @@ export const LiveAuctionRoom: React.FC = () => {
         }
 
         await markLotSold(activeLot.id, activeLot.leadingTeamId, activeLot.currentBid);
-        showFeedback(
-          `Lot #${currentLot.lotNumber} (${currentLot.name}) marked SOLD to ${activeLot.leadingTeamName} for ₹${activeLot.currentBid.toLocaleString('en-IN')}!`
-        );
       } else {
         await markLotUnsold(activeLot.id);
-        showFeedback(
-          `Lot #${currentLot.lotNumber} (${currentLot.name}) marked UNSOLD and queued.`
-        );
       }
 
       setModalAction(null);
     } catch (err: any) {
       console.error(`Failed to execute ${modalAction} settlement:`, err);
-      setActionError(err.message || 'An error occurred during lot settlement.');
       setModalAction(null);
     } finally {
       setIsSettling(false);
@@ -281,12 +234,10 @@ export const LiveAuctionRoom: React.FC = () => {
     nextStage: 'pool_a_unsold' | 'pool_b' | 'pool_b_unsold' | 'concluded'
   ) => {
     setIsTransitioning(true);
-    setActionError(null);
     try {
       await transitionStage(nextStage);
-      showFeedback(`Auction stage transitioned to ${nextStage.replace(/_/g, ' ').toUpperCase()}.`);
     } catch (err: any) {
-      setActionError(err.message || 'Failed to transition auction stage.');
+      console.error('Failed to transition auction stage:', err);
     } finally {
       setIsTransitioning(false);
     }
@@ -295,13 +246,11 @@ export const LiveAuctionRoom: React.FC = () => {
   const handleStopSession = async () => {
     if (isStoppingSession) return;
     setIsStoppingSession(true);
-    setActionError(null);
     try {
       await stopSession();
       setShowStopSessionModal(false);
-      showFeedback(`Auction session "${activeSession?.title || 'Current'}" stopped and concluded.`);
     } catch (err: any) {
-      setActionError(err.message || 'Failed to stop auction session.');
+      console.error('Failed to stop auction session:', err);
       setShowStopSessionModal(false);
     } finally {
       setIsStoppingSession(false);
@@ -921,13 +870,21 @@ export const LiveAuctionRoom: React.FC = () => {
                                   : `Pool B (${breakdown.reservedPoolBSlots} other slot${breakdown.reservedPoolBSlots === 1 ? '' : 's'} × ₹${state.poolBBasePrice.toLocaleString('en-IN')}): ₹${breakdown.poolBReserve.toLocaleString('en-IN')}`,
                               ].join(' | ');
 
-                              const bid500Amount = currentLot ? state.currentBid + 500 : 0;
-                              const bid1000Amount = currentLot ? state.currentBid + 1000 : 0;
+                              const isPoolB = currentLot?.pool === 'Pool B';
+                              const primaryIncrement = isPoolB ? 200 : 500;
+                              const secondaryIncrement = isPoolB ? 500 : 1000;
 
-                              const elig500 = currentLot
+                              const bidPrimaryAmount = currentLot
+                                ? state.currentBid + primaryIncrement
+                                : 0;
+                              const bidSecondaryAmount = currentLot
+                                ? state.currentBid + secondaryIncrement
+                                : 0;
+
+                              const eligPrimary = currentLot
                                 ? evaluateBidEligibility({
                                     remainingPurse: team.remainingPurse,
-                                    proposedBid: bid500Amount,
+                                    proposedBid: bidPrimaryAmount,
                                     playerPool: currentLot.pool,
                                     config: squadComposition,
                                     counts,
@@ -937,10 +894,10 @@ export const LiveAuctionRoom: React.FC = () => {
                                   })
                                 : null;
 
-                              const elig1000 = currentLot
+                              const eligSecondary = currentLot
                                 ? evaluateBidEligibility({
                                     remainingPurse: team.remainingPurse,
-                                    proposedBid: bid1000Amount,
+                                    proposedBid: bidSecondaryAmount,
                                     playerPool: currentLot.pool,
                                     config: squadComposition,
                                     counts,
@@ -950,25 +907,27 @@ export const LiveAuctionRoom: React.FC = () => {
                                   })
                                 : null;
 
-                              const disable500 =
+                              const disablePrimary =
                                 !currentLot ||
                                 isSubmittingBid ||
                                 isUndoingBid ||
                                 isSessionPausedOrDone ||
-                                !elig500?.isEligible;
+                                !eligPrimary?.isEligible;
 
-                              const disable1000 =
+                              const disableSecondary =
                                 !currentLot ||
                                 isSubmittingBid ||
                                 isUndoingBid ||
                                 isSessionPausedOrDone ||
-                                !elig1000?.isEligible;
+                                !eligSecondary?.isEligible;
 
-                              const isIneligible = Boolean(currentLot && elig500 && !elig500.isEligible);
+                              const isIneligible = Boolean(
+                                currentLot && eligPrimary && !eligPrimary.isEligible
+                              );
                               const ineligibilityExplanation = isIneligible
-                                ? elig500?.reason
-                                : currentLot && elig1000 && !elig1000.isEligible
-                                ? `+₹1,000 blocked: ${elig1000.reason}`
+                                ? eligPrimary?.reason
+                                : currentLot && eligSecondary && !eligSecondary.isEligible
+                                ? `+₹${secondaryIncrement.toLocaleString('en-IN')} blocked: ${eligSecondary.reason}`
                                 : null;
 
                               return (
@@ -1103,29 +1062,29 @@ export const LiveAuctionRoom: React.FC = () => {
                                   >
                                     <button
                                       type="button"
-                                      disabled={disable500}
+                                      disabled={disablePrimary}
                                       title={
-                                        elig500 && !elig500.isEligible
-                                          ? elig500.reason || 'Financially ineligible'
-                                          : `Place ₹${bid500Amount.toLocaleString('en-IN')} bid for ${team.name}`
+                                        eligPrimary && !eligPrimary.isEligible
+                                          ? eligPrimary.reason || 'Financially ineligible'
+                                          : `Place ₹${bidPrimaryAmount.toLocaleString('en-IN')} bid for ${team.name}`
                                       }
-                                      onClick={() => submitTeamBid(team.id, team.name, bid500Amount)}
+                                      onClick={() => submitTeamBid(team.id, bidPrimaryAmount)}
                                       className="py-1.5 px-1 rounded bg-lime-accent hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-[11px] font-bold transition-colors border border-transparent disabled:border-border-subtle whitespace-nowrap"
                                     >
-                                      +₹500
+                                      +₹{primaryIncrement.toLocaleString('en-IN')}
                                     </button>
                                     <button
                                       type="button"
-                                      disabled={disable1000}
+                                      disabled={disableSecondary}
                                       title={
-                                        elig1000 && !elig1000.isEligible
-                                          ? elig1000.reason || 'Financially ineligible'
-                                          : `Place ₹${bid1000Amount.toLocaleString('en-IN')} bid for ${team.name}`
+                                        eligSecondary && !eligSecondary.isEligible
+                                          ? eligSecondary.reason || 'Financially ineligible'
+                                          : `Place ₹${bidSecondaryAmount.toLocaleString('en-IN')} bid for ${team.name}`
                                       }
-                                      onClick={() => submitTeamBid(team.id, team.name, bid1000Amount)}
+                                      onClick={() => submitTeamBid(team.id, bidSecondaryAmount)}
                                       className="py-1.5 px-1 rounded bg-lime-accent/90 hover:bg-lime-dim disabled:bg-surface-card disabled:text-text-muted disabled:opacity-40 disabled:cursor-not-allowed text-surface font-mono text-[11px] font-bold transition-colors border border-transparent disabled:border-border-subtle whitespace-nowrap"
                                     >
-                                      +₹1,000
+                                      +₹{secondaryIncrement.toLocaleString('en-IN')}
                                     </button>
                                   </div>
 
