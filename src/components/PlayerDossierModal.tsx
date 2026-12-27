@@ -43,7 +43,7 @@ export const PlayerDossierModal: React.FC<PlayerDossierModalProps> = ({
     <Modal
       isOpen={Boolean(player)}
       onClose={onClose}
-      maxWidthClass="max-w-2xl"
+      maxWidthClass="max-w-3xl"
       ariaLabel="Player Dossier"
     >
       {player && (
@@ -70,10 +70,10 @@ export const PlayerDossierModal: React.FC<PlayerDossierModalProps> = ({
             </button>
           </div>
 
-          {/* Scrollable Body */}
-          <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4 sm:p-5 space-y-4">
-            <div className="bg-surface-dark border border-border-slate rounded-xl p-3.5 sm:p-4 flex flex-col sm:flex-row items-center sm:items-stretch gap-4 relative overflow-hidden">
-              <div className="w-28 h-32 sm:w-36 sm:h-40 rounded-xl bg-surface-card border-2 border-border-slate overflow-hidden shrink-0 shadow-xl relative flex items-center justify-center">
+          {/* Scrollable Body (single unified scrollbar for player details + bid history) */}
+          <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar p-4 sm:p-5 space-y-5">
+            <div className="bg-surface-dark border border-border-slate rounded-xl p-4 sm:p-5 flex flex-col sm:flex-row items-center sm:items-stretch gap-5 relative overflow-hidden">
+              <div className="w-55 h-60 sm:w-60 sm:h-68 rounded-xl bg-surface-card border-2 border-border-slate overflow-hidden shrink-0 shadow-xl relative flex items-center justify-center">
                 {player.photoUrl && !imgFailed ? (
                   <img
                     alt={player.name}
@@ -195,10 +195,10 @@ export const PlayerDossierModal: React.FC<PlayerDossierModalProps> = ({
                   </span>
                 </div>
 
-                <div className="max-h-56 overflow-y-auto custom-scrollbar bg-surface-dark border border-border-slate rounded-lg">
+                <div className="bg-surface-dark border border-border-slate rounded-lg overflow-hidden">
                   {player.bidHistory && player.bidHistory.length > 0 ? (
                     <table className="w-full text-left border-collapse text-sm">
-                      <thead className="sticky top-0 z-10 bg-[#1C2229] border-b border-border-slate">
+                      <thead className="bg-[#1C2229] border-b border-border-slate">
                         <tr className="font-headline text-xs text-text-muted uppercase tracking-wider">
                           <th className="py-2 px-4 w-14">#</th>
                           <th className="py-2 px-4">Bidding Team</th>
