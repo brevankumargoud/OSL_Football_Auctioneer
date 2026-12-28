@@ -24,13 +24,25 @@ Apply files in this exact order on a fresh database (e.g., via the Supabase SQL 
 14. `database/migrations/013_stop_auction_session.sql`
 15. `database/migrations/014_stop_session_mark_remaining_unsold.sql`
 16. `database/migrations/015_friendly_duplicate_guards.sql`
+17. `database/migrations/016_squad_composition_and_undo_bid.sql`
+18. `database/migrations/017_setup_squad_composition.sql`
+19. `database/migrations/018_captain_auth_and_photos.sql`
+20. `database/migrations/019_team_logos_and_dynamic_teams.sql`
+21. `database/migrations/020_pool_a_exact_allocation_and_reserve_fix.sql`
+22. `database/migrations/021_phase_aware_reserve_lifecycle.sql`
+23. `database/migrations/022_performance_indexes.sql`
+24. `database/migrations/023_fix_combined_reserve_overload.sql`
+25. `database/migrations/024_session_snapshot_isolation.sql`
+26. `database/migrations/025_allow_one_rupee_manual_bid_increment.sql`
+27. `database/migrations/026_fix_team_creation_and_session_scoped_uniqueness.sql`
+28. `database/migrations/027_pool_b_bid_increment_200.sql`
 
 > [!IMPORTANT]
 > Never re-run `003_seed_initial_data.sql` on an active/reset database unless you intentionally want to re-seed the initial sample dataset. Also note that `008_post_attempt2_fixes.sql` runs `ALTER TYPE session_stage ADD VALUE IF NOT EXISTS ...`, which PostgreSQL requires to execute outside an explicit `BEGIN ... COMMIT` transaction block.
 
 ---
 
-## 2. Migration Inventory (001–015)
+## 2. Migration Inventory (001–027)
 
 | File | Purpose & Key Changes |
 | :--- | :--- |
@@ -49,12 +61,25 @@ Apply files in this exact order on a fresh database (e.g., via the Supabase SQL 
 | `013_stop_auction_session.sql` | Adds `osl_stop_session(p_session_id UUID)` to conclude an active/paused session and cancel any active lot while preserving settled records. |
 | `014_stop_session_mark_remaining_unsold.sql` | Updates `osl_stop_session` to insert `'unsold'` `auction_lots` rows for all remaining unauctioned players in the session when stopped. |
 | `015_friendly_duplicate_guards.sql` | Adds explicit staged-vs-captain, captain-vs-captain, and retained-vs-player conflict checks inside `osl_create_and_start_session`. |
+| `016_squad_composition_and_undo_bid.sql` | Adds `min_squad_size`, `min_pool_a_players`, and `min_pool_b_players` to `auction_sessions`; adds `osl_calculate_reserved_purse`, `osl_update_squad_composition`, and `osl_undo_last_bid`; hardens `osl_record_bid` and `osl_mark_lot_sold` with Pool B reserve protection. |
+| `017_setup_squad_composition.sql` | Adds squad composition columns to `auction_setup_settings` and adds `osl_save_setup_squad_composition` so upcoming squad rules can be edited independently of historical sessions. |
+| `018_captain_auth_and_photos.sql` | Creates `public.app_captain_users` with strict RLS, adds `get_my_captain_profile()`, adds `captain_photo_path` to `public.teams` and `team_purse_balances`, and adds `osl_update_team_captain_photo`. |
+| `019_team_logos_and_dynamic_teams.sql` | Adds `logo_path` and `is_active` to `public.teams`, introduces `public.session_teams`, and adds dynamic team management RPCs (`osl_create_team`, `osl_remove_team`, `osl_restore_team`, `osl_update_team_logo`). |
+| `020_pool_a_exact_allocation_and_reserve_fix.sql` | Fixes combined reserve bug where flexible slots folded into Pool B; adds `exact_pool_a_allocation` to `auction_sessions` and `auction_setup_settings`; adds `osl_calculate_combined_reserve(...)` (7-arg); enforces exact Pool A cap in `osl_record_bid` and `osl_mark_lot_sold`. |
+| `021_phase_aware_reserve_lifecycle.sql` | Replaces combined reserve logic with 8-arg phase-aware `osl_calculate_combined_reserve(..., p_session_stage)` releasing Pool A reserve in Pool B and releasing both in `unsold_final` / `concluded`. |
+| `022_performance_indexes.sql` | Adds 4 non-destructive composite indexes on `auction_lots`, `team_squad_members`, and `purse_ledger` for hot live-auction and history queries. |
+| `023_fix_combined_reserve_overload.sql` | Drops the obsolete 7-arg `osl_calculate_combined_reserve` overload and updates `osl_update_squad_composition` to pass all 8 args explicitly. |
+| `024_session_snapshot_isolation.sql` | Adds immutable snapshot columns (`team_name`, `short_code`, `captain_name`, `captain_role`, `captain_photo_path`, `logo_path`) to `session_teams`, updates `team_purse_balances` to read strictly from snapshots, adds upcoming pool defaults to `auction_setup_settings`, and updates `osl_remove_team`. |
+| `025_allow_one_rupee_manual_bid_increment.sql` | Updates `osl_record_bid` to allow manual increments ≥ `₹1` above the current highest bid while preserving `FOR UPDATE` locking and 8-arg phase-aware reserve checks. |
+| `026_fix_team_creation_and_session_scoped_uniqueness.sql` | Populates `NOT NULL` `session_teams` snapshot columns in `osl_create_team` and `osl_restore_team`, and scopes team name / short-code uniqueness to `is_active = true`. |
+| `027_pool_b_bid_increment_200.sql` | Lowers Pool B `min_bid_increment` default from `₹500` to `₹200` in `auction_setup_settings` and `pool_configurations` without modifying Pool A (`₹500`). |
 
 ---
 
 ## 3. Authoring New Migrations Safely
 
-1. Never edit or delete historical migrations `001`–`015`; always create the next sequential file (`016_*.sql`).
+1. Never edit or delete historical migrations `001`–`027`; always create the next sequential file (`028_*.sql`).
 2. Keep `SECURITY DEFINER` functions pinned to `SET search_path = public, auth, pg_temp`.
 3. Include `IF NOT is_auction_admin() THEN RAISE EXCEPTION ...` inside admin RPCs and pair them with `REVOKE ALL ... FROM PUBLIC, anon; GRANT EXECUTE ... TO authenticated;`.
-4. Include explicit `WHERE` clauses on full-table `UPDATE`/`DELETE` statements to satisfy `pg-safeupdate`.
+4. Avoid changing the parameter count of an existing function with `CREATE OR REPLACE FUNCTION` without dropping the old signature (prevents overload ambiguity like Migration `023`).
+5. Include explicit `WHERE` clauses on full-table `UPDATE`/`DELETE` statements to satisfy `pg-safeupdate`.
