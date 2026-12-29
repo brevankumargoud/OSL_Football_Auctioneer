@@ -1,5 +1,10 @@
 import { z } from 'zod';
-import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
+import {
+  anonServerSupabase,
+  getServiceRoleSupabase,
+  getAuthenticatedServerSupabase,
+  isServiceRoleConfigured,
+} from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
 import type { DbAuctionSession } from '../../types/database.ts';
 import { validateSquadCompositionConfig } from '../../utils/purseProtection.ts';
@@ -48,7 +53,7 @@ const updateInitialPurseSchema = z.object({
 export async function handleGetActiveSession(): Promise<{ status: number; body: any }> {
   try {
     // 1. Search for live or paused tournament session
-    const { data: liveSessions, error: liveErr } = await serverSupabase
+    const { data: liveSessions, error: liveErr } = await anonServerSupabase
       .from('auction_sessions')
       .select('*')
       .in('status', ['live', 'paused'])
@@ -71,7 +76,7 @@ export async function handleGetActiveSession(): Promise<{ status: number; body: 
     }
 
     // 2. Search for draft or setup session
-    const { data: upcomingSessions, error: upcomingErr } = await serverSupabase
+    const { data: upcomingSessions, error: upcomingErr } = await anonServerSupabase
       .from('auction_sessions')
       .select('*')
       .in('status', ['draft', 'setup'])
@@ -94,7 +99,7 @@ export async function handleGetActiveSession(): Promise<{ status: number; body: 
     }
 
     // 3. Fallback to latest created session
-    const { data: fallbackSessions, error: fallbackErr } = await serverSupabase
+    const { data: fallbackSessions, error: fallbackErr } = await anonServerSupabase
       .from('auction_sessions')
       .select('*')
       .order('created_at', { ascending: false })
@@ -264,7 +269,7 @@ export async function handleTransitionStage(
  */
 export async function handleGetSetupSettings(): Promise<{ status: number; body: any }> {
   try {
-    const { data, error } = await serverSupabase
+    const { data, error } = await anonServerSupabase
       .from('auction_setup_settings')
       .select('*')
       .eq('id', 'default')
@@ -507,7 +512,9 @@ export async function handleResetEntireAuctionData(
       : [];
 
     // Also scan `player-photos` under `players/` for any orphaned uploads
-    const storageClient = serverSupabase.storage.from('player-photos');
+    const storageClient = (
+      isServiceRoleConfigured() ? getServiceRoleSupabase() : client
+    ).storage.from('player-photos');
     const allPaths = new Set<string>(dbPhotoPaths);
     const storageErrors: string[] = [];
 
@@ -538,7 +545,7 @@ export async function handleResetEntireAuctionData(
       const batch = pathsToDelete.slice(i, i + 100);
       const { error: removeErr } = await storageClient.remove(batch);
       if (removeErr) {
-        // Fallback: retry with authenticated admin client in case serverSupabase lacks service role
+        // Fallback: retry with authenticated admin client if service role is unavailable
         const { error: adminRemoveErr } = await client.storage
           .from('player-photos')
           .remove(batch);

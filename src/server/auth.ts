@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { serverSupabase, getAuthenticatedServerSupabase } from './db.ts';
+import { anonServerSupabase, getAuthenticatedServerSupabase } from './db.ts';
 import { recordAuthTiming } from './timing.ts';
 
 export interface AuthenticatedUser {
@@ -123,7 +123,7 @@ export async function verifyUserAuth(
     const {
       data: { user },
       error: userErr,
-    } = await serverSupabase.auth.getUser(token);
+    } = await anonServerSupabase.auth.getUser(token);
 
     if (userErr || !user) {
       recordAuthTiming(performance.now() - t0, false);

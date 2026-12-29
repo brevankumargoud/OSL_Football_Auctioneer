@@ -1,15 +1,10 @@
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import { createHash } from 'node:crypto';
 
-function getRequiredEnvConfig() {
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  const anonKey = (
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    process.env.PUBLISHABLE_KEY ||
-    ''
-  ).trim();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+function getSupabaseUrl(): string {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
 
   if (!url || url.includes('your-project')) {
     throw new Error(
@@ -17,39 +12,91 @@ function getRequiredEnvConfig() {
     );
   }
 
+  return url;
+}
+
+function getAnonEnvConfig() {
+  const url = getSupabaseUrl();
+  const anonKey = (
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    process.env.PUBLISHABLE_KEY ||
+    ''
+  ).trim();
+
   if (!anonKey || anonKey.includes('your-anon-key')) {
     throw new Error(
       '[ServerDB] Missing required server environment variable: SUPABASE_ANON_KEY (or VITE_SUPABASE_ANON_KEY).'
     );
   }
 
-  return { url, anonKey, serviceRoleKey };
+  return { url, anonKey };
 }
 
-let cachedServerSupabase: SupabaseClient | null = null;
+function getServiceRoleEnvConfig() {
+  const url = getSupabaseUrl();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
+  if (!serviceRoleKey || serviceRoleKey.includes('your-server-only-service-role-key')) {
+    throw new Error(
+      '[ServerDB] Missing required server environment variable: SUPABASE_SERVICE_ROLE_KEY.'
+    );
+  }
+
+  return { url, serviceRoleKey };
+}
+
+export function isServiceRoleConfigured(): boolean {
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  return Boolean(
+    serviceRoleKey && !serviceRoleKey.includes('your-server-only-service-role-key')
+  );
+}
+
+let cachedAnonSupabase: SupabaseClient | null = null;
+let cachedServiceRoleSupabase: SupabaseClient | null = null;
 
 /**
- * Returns the server-side Supabase client singleton, validating required env vars on first use.
+ * Returns the anonymous server-side Supabase client singleton for unauthenticated/public reads
+ * and JWT validation. Strictly enforces PostgreSQL RLS and NEVER uses SUPABASE_SERVICE_ROLE_KEY.
  */
-export function getServerSupabase(): SupabaseClient {
-  if (!cachedServerSupabase) {
-    const { url, anonKey, serviceRoleKey } = getRequiredEnvConfig();
-    cachedServerSupabase = createClient(url, serviceRoleKey || anonKey, {
+export function getAnonServerSupabase(): SupabaseClient {
+  if (!cachedAnonSupabase) {
+    const { url, anonKey } = getAnonEnvConfig();
+    cachedAnonSupabase = createClient(url, anonKey, {
       auth: {
         persistSession: false,
         autoRefreshToken: false,
       },
     });
   }
-  return cachedServerSupabase;
+  return cachedAnonSupabase;
 }
 
 /**
- * Lazy-initialized server-side Supabase client proxy for default public/anon operations.
+ * Returns the privileged server-side Supabase client singleton initialized strictly with
+ * SUPABASE_SERVICE_ROLE_KEY. Reserve exclusively for operations that require bypassing RLS
+ * (e.g., Auth Admin API, restricted auth registry checks, and orphaned Storage cleanup).
  */
-export const serverSupabase: SupabaseClient = new Proxy({} as SupabaseClient, {
+export function getServiceRoleSupabase(): SupabaseClient {
+  if (!cachedServiceRoleSupabase) {
+    const { url, serviceRoleKey } = getServiceRoleEnvConfig();
+    cachedServiceRoleSupabase = createClient(url, serviceRoleKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false,
+      },
+    });
+  }
+  return cachedServiceRoleSupabase;
+}
+
+/**
+ * Lazy-initialized anonymous server-side Supabase client proxy for public/RLS-enforced operations.
+ */
+export const anonServerSupabase: SupabaseClient = new Proxy({} as SupabaseClient, {
   get(_target, prop, receiver) {
-    const client = getServerSupabase();
+    const client = getAnonServerSupabase();
     const value = Reflect.get(client, prop, receiver);
     return typeof value === 'function' ? value.bind(client) : value;
   },
@@ -86,10 +133,11 @@ function pruneAuthClientCache(now: number) {
  * Returns a short-TTL cached Supabase client scoped to the caller's exact JWT hash,
  * avoiding repeated createClient() overhead across rapid live auction actions.
  * Token isolation is strict: clients are keyed by SHA-256(token), never by userId.
+ * Falls back strictly to the anonymous client when no token is provided.
  */
 export function getAuthenticatedServerSupabase(userAccessToken?: string): SupabaseClient {
   if (!userAccessToken) {
-    return getServerSupabase();
+    return getAnonServerSupabase();
   }
 
   const now = Date.now();
@@ -100,7 +148,7 @@ export function getAuthenticatedServerSupabase(userAccessToken?: string): Supaba
   }
 
   pruneAuthClientCache(now);
-  const { url, anonKey } = getRequiredEnvConfig();
+  const { url, anonKey } = getAnonEnvConfig();
   const client = createClient(url, anonKey, {
     auth: {
       persistSession: false,
@@ -122,5 +170,11 @@ export function getAuthenticatedServerSupabase(userAccessToken?: string): Supaba
 }
 
 export function clearAuthenticatedClientCache(): void {
+  authClientCache.clear();
+}
+
+export function resetServerSupabaseClients(): void {
+  cachedAnonSupabase = null;
+  cachedServiceRoleSupabase = null;
   authClientCache.clear();
 }

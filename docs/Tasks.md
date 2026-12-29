@@ -112,3 +112,16 @@ Detailed findings and diagrams: [performance-audit.md](engineering-notes/perform
 - [x] Add `tests/sessionSnapshotIsolation.test.ts`, run all tests, and run `npm run build`.
 - [ ] **Manual:** Apply `database/migrations/024_session_snapshot_isolation.sql` in Supabase SQL Editor (after `023`).
 - [ ] **Manual:** Verify all 7 isolation scenarios in live app after deployment.
+
+
+---
+
+# Tasks — Public Release Preparation (2026-12-29)
+
+- [ ] **OSL-01:** Add root `LICENSE` (MIT, 2026 Revan Kumar Goud Bommagoni) and clarify branding/third-party asset exclusions in `README.md`.
+- [ ] **OSL-02:** Update `.env.example` with all verified frontend, backend, and optional variables (placeholders only; leave `.env` untouched).
+- [ ] **OSL-03:** Add HTTP security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `HSTS`, `CSP`) to `vercel.json` while preserving `/api/*` `Cache-Control`, Supabase, and Google Fonts/Material Symbols.
+- [ ] **OSL-04:** Sanitize global HTTP `500` catch-all error responses in `src/server/router.ts` and add regression test coverage.
+- [ ] **OSL-05:** Split `src/server/db.ts` into `getAnonServerSupabase()` and `getServiceRoleSupabase()`, update all consumers, and add/verify targeted tests.
+- [ ] **Docs:** Create root `SECURITY.md` and add `Adaptability & Potential Use Cases` section to `README.md`.
+- [ ] **Verify:** Run `npx tsc --noEmit`, `node --experimental-strip-types --test tests/*.test.ts`, `npm run build`, inspect `git diff`, and update `task_status.md` and `engineering-notes/feature-implementation-notes.md`.

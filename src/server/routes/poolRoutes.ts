@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
+import { anonServerSupabase, getAuthenticatedServerSupabase } from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
 import { calculateReservedPurse, computeTeamSquadCounts } from '../../utils/purseProtection.ts';
 
@@ -31,7 +31,7 @@ export async function handleGetPoolConfigurations(
   }
 
   try {
-    const { data, error } = await serverSupabase
+    const { data, error } = await anonServerSupabase
       .from('pool_configurations')
       .select('*')
       .eq('session_id', sessionId)

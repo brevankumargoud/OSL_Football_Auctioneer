@@ -44,3 +44,9 @@
 - **Frontend:** `AuctionSetup.tsx` reads `upcomingTeams` via `GET /api/teams` (`is_active = true`) and no longer renders `Excluded / Historical Teams` or `Restore`.
 - **Live Auction UX:** `LiveAuctionRoom.tsx` renders `TeamLogo` beside `Bidding Team:` using the active session's `state.teams` snapshot (zero extra API calls).
 - **Manual Action Required:** Apply `023_fix_combined_reserve_overload.sql` and `024_session_snapshot_isolation.sql` manually in Supabase SQL Editor.
+
+
+## Public Release Preparation Context (2026-12-29)
+- **Branch:** `dev` (`5c63f89f622b5b41f4a590b903c9df2609b44675`), authorized by user (will later be pushed and merged to `origin/main` via PR).
+- **Approved scope:** `OSL-01` (MIT `LICENSE` + asset exclusions), `OSL-02` (complete `.env.example`), `OSL-03` (HTTP security headers in `vercel.json`), `OSL-04` (sanitize HTTP `500` error messages in `src/server/router.ts`), `OSL-05` (separate `getAnonServerSupabase()` and `getServiceRoleSupabase()`), root `SECURITY.md`, and README `Adaptability & Potential Use Cases`.
+- **Excluded:** Seed data anonymization, third-party image replacement, rate limiting, player-photo magic-byte validation, RPC auth changes, CI/CD workflows, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `package.json` changes, DB migrations, and refactoring.

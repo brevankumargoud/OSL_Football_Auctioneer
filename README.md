@@ -138,4 +138,34 @@ OSL Auctioneer builds to a static SPA (`dist/`) paired with a Node.js API server
 
 ---
 
+## Adaptability & Potential Use Cases
+
+OSL Auctioneer was originally developed for Ongole Soccer League player auctions, but its underlying architecture can serve as a foundation for other auction-based workflows.
+
+With relatively minor code modifications and configuration adjustments, depending on requirements, it may be adapted for:
+
+- Sports league and player auctions.
+- Team formation and player allocation.
+- Equipment and asset auctions.
+- Other organized bidding and auction management workflows.
+
+Such adaptations may involve changes to auction rules, bidding increments, participant management, item categories, and workflow-specific business logic.
+
+> **Note:** OSL Auctioneer currently implements the requirements of OSL and is not a ready-to-deploy generic auction platform. Other use cases require appropriate modifications and testing.
+
+---
+
+## License & Third-Party Assets
+
+The source code of this project is licensed under the [MIT License](LICENSE) (`Copyright (c) 2026 Revan Kumar Goud Bommagoni`).
+
+The MIT License does **not** automatically cover third-party materials, institutional branding, trademarks, or external assets whose rights are held by their respective owners. In particular:
+
+- `public/fc-rgukt-ongole-logo.png` and `public/favicon.png` (FC RGUKT Ongole branding and crest assets).
+- Third-party image URLs referenced by seed data (for example, external URLs in `database/migrations/003_seed_initial_data.sql`).
+
+These assets remain subject to their respective ownership and licensing terms.
+
+---
+
 **Built by Revan Kumar Goud Bommagoni**

@@ -108,3 +108,37 @@ Full evidence and sequence diagrams live in [performance-audit.md](engineering-n
 - Adds setup-level pool defaults to `public.auction_setup_settings`.
 - Updates `osl_update_team_logo` and `osl_remove_team` to protect logos referenced by any `session_teams` snapshot and allow removing teams from upcoming setup without affecting active/historical sessions.
 - Updates `osl_create_and_start_session` to atomically snapshot all upcoming config into the new session in a single PostgreSQL transaction.
+
+
+---
+
+# Design — Public Release Preparation (2026-12-29)
+
+## 1. Supabase Client Separation (`src/server/db.ts`)
+- Replace the overloaded `getServerSupabase()` / `serverSupabase` singleton (which silently fell back to `SUPABASE_SERVICE_ROLE_KEY`) with:
+  - `getAnonServerSupabase()`: cached singleton initialized strictly with `SUPABASE_ANON_KEY` / `VITE_SUPABASE_ANON_KEY` / `PUBLISHABLE_KEY` (never `SUPABASE_SERVICE_ROLE_KEY`).
+  - `getServiceRoleSupabase()`: cached singleton initialized strictly with `SUPABASE_SERVICE_ROLE_KEY`; throws if not configured so privileged callers fail explicitly rather than silently downgrading or leaking privilege.
+  - `isServiceRoleConfigured()`: boolean helper checking `SUPABASE_SERVICE_ROLE_KEY`.
+- Consumer classification:
+  - **Anon client:** `src/server/auth.ts` (`auth.getUser(token)`), `src/server/routes/lotRoutes.ts` (public reads + fallback), `src/server/routes/playerRoutes.ts` (`handleGetPlayers`), `src/server/routes/poolRoutes.ts` (`handleGetPoolConfigurations`), `src/server/routes/sessionRoutes.ts` (`handleGetActiveSession`, `handleGetSetupSettings`), `src/server/routes/teamRoutes.ts` (`handleGetTeamPurseBalances`, `handleGetSquadMembers`, `handleGetTeams`).
+  - **Service-role client:** `src/server/routes/captainRoutes.ts` (Auth Admin API + restricted `app_captain_users` / `app_admin_users` lookups) and `src/server/routes/sessionRoutes.ts` (`handleResetEntireAuctionData` Storage cleanup, falling back to the authenticated admin client if service role is not configured).
+
+## 2. Error Sanitization (`src/server/router.ts`)
+- In the global `catch` block, log the full error server-side (`console.error`) and return `{ error: 'Internal Server Error', message: 'An unexpected server error occurred.' }` (never raw `err.message`).
+- In `sendResponse()`, for `statusCode >= 500`, sanitize `data.message` if present so accidental internal messages are not leaked.
+- Export `sendResponse` / error-sanitization behavior or make `handleApiRequest` testable via mock `IncomingMessage`/`ServerResponse` in Node tests.
+
+## 3. HTTP Security Headers (`vercel.json`)
+- Preserve existing `/api/(.*)` `Cache-Control: no-store, max-age=0`.
+- Apply baseline headers globally (`source: "/(.*)"`):
+  - `X-Content-Type-Options: nosniff`
+  - `X-Frame-Options: DENY`
+  - `Referrer-Policy: strict-origin-when-cross-origin`
+  - `Strict-Transport-Security: max-age=63072000; includeSubDomains`
+  - `Content-Security-Policy`: allows `'self'`, `'unsafe-inline'` styles (Tailwind/inline `<style>` in `index.html`), Google Fonts (`https://fonts.googleapis.com`, `https://fonts.gstatic.com`), Supabase (`https://*.supabase.co`, `wss://*.supabase.co`), and `https://lh3.googleusercontent.com` / `data:` / `blob:` images, with `frame-ancestors 'none'`, `object-src 'none'`, `base-uri 'self'`, `form-action 'self'`.
+
+## 4. Public-Release Documentation & License
+- Root `LICENSE`: verbatim standard MIT License (`Copyright (c) 2026 Revan Kumar Goud Bommagoni`).
+- Root `SECURITY.md`: concise vulnerability disclosure policy with safe contact placeholder.
+- `.env.example`: frontend (`VITE_*`), backend/server-only (`SUPABASE_*`, `PUBLISHABLE_KEY`), and optional runtime (`CORS_ALLOWED_ORIGINS`, `PORT`, `HOST`) sections verified directly from source references.
+- `README.md`: add `Adaptability & Potential Use Cases` and `License & Third-Party Assets` sections.

@@ -59,3 +59,21 @@
 | Highest Bidder Team Logo (`LiveAuctionRoom.tsx`) | Completed | Displays active-session `TeamLogo` beside `Bidding Team:` with graceful fallback |
 | Tests & Production Build | Running / Verifying | `tests/sessionSnapshotIsolation.test.ts` + full test suite + `npm run build` |
 | Manual DB Migration & Live Verification | Manual Pending | Apply `023` then `024` in Supabase SQL Editor and smoke test all scenarios |
+
+
+---
+
+# Task Status — Public Release Preparation (2026-12-29)
+
+| Requirement | Status | Notes |
+| --- | --- | --- |
+| Planning & Design Docs (`Requirements`, `Design`, `Tasks`, `Context`) | Completed | Updated existing docs for approved scope only |
+| `OSL-01`: Root MIT `LICENSE` + README asset exclusions | Completed | `Copyright (c) 2026 Revan Kumar Goud Bommagoni` |
+| `OSL-02`: Complete `.env.example` | Completed | Verified frontend, backend, and optional vars; placeholders only; `.env` untouched |
+| `OSL-03`: HTTP Security Headers (`vercel.json`) | Completed | Added `nosniff`, `DENY`, `Referrer-Policy`, `HSTS`, and compatible `CSP`; preserved `/api/*` `Cache-Control` |
+| `OSL-04`: Sanitize HTTP `500` errors (`src/server/router.ts`) | Completed | Removed raw `err.message` from 500 catch-all, sanitized `data.message` for 5xx, fixed `timings` TDZ crash on sync replies (`getRequestTimings()`) |
+| `OSL-05`: Split `anon` vs `service_role` Supabase clients | Completed | Replaced `serverSupabase`/`getServerSupabase` with `getAnonServerSupabase()`/`anonServerSupabase` and `getServiceRoleSupabase()` |
+| Root `SECURITY.md` | Completed | Public vulnerability disclosure policy with safe contact placeholder |
+| README `Adaptability & Potential Use Cases` | Completed | Honest positioning without overclaiming generic readiness |
+| Regression Tests (`tests/publicReleaseSecurity.test.ts`) | Completed | Added 6 targeted tests covering `OSL-01`–`OSL-05` |
+| Full Suite & Production Build Verification | Running / Verifying | `node --experimental-strip-types --test tests/*.test.ts` & `npm run build` |

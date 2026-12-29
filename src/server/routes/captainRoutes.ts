@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
+import {
+  getServiceRoleSupabase,
+  getAuthenticatedServerSupabase,
+  isServiceRoleConfigured,
+} from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -18,8 +22,9 @@ export function isDuplicateEmailError(err: any): boolean {
 }
 
 async function findAuthUserIdByEmail(normalizedEmail: string): Promise<string | null> {
+  const adminClient = getServiceRoleSupabase();
   // 1. Fast path: lookup in app_captain_users (indexed unique email)
-  const { data: capRow } = await serverSupabase
+  const { data: capRow } = await adminClient
     .from('app_captain_users')
     .select('user_id')
     .ilike('email', normalizedEmail)
@@ -32,7 +37,7 @@ async function findAuthUserIdByEmail(normalizedEmail: string): Promise<string | 
   // 2. Fallback: scan Supabase Auth users for orphaned / previous-session accounts
   const perPage = 200;
   for (let page = 1; page <= 25; page++) {
-    const { data, error } = await serverSupabase.auth.admin.listUsers({ page, perPage });
+    const { data, error } = await adminClient.auth.admin.listUsers({ page, perPage });
     if (error || !data?.users?.length) {
       return null;
     }
@@ -51,7 +56,8 @@ async function findAuthUserIdByEmail(normalizedEmail: string): Promise<string | 
 }
 
 async function checkAdminUserConflict(userId: string): Promise<boolean> {
-  const { data: adminConflict } = await serverSupabase
+  const adminClient = getServiceRoleSupabase();
+  const { data: adminConflict } = await adminClient
     .from('app_admin_users')
     .select('user_id')
     .eq('user_id', userId)
@@ -64,14 +70,15 @@ async function findActiveTeamConflict(
   normalizedEmail: string,
   targetTeamId: string
 ): Promise<string | null> {
+  const adminClient = getServiceRoleSupabase();
   const [{ data: byUser }, { data: byEmail }] = await Promise.all([
-    serverSupabase
+    adminClient
       .from('app_captain_users')
       .select('team_id, teams!inner(id, name, is_active)')
       .eq('user_id', userId)
       .neq('team_id', targetTeamId)
       .maybeSingle(),
-    serverSupabase
+    adminClient
       .from('app_captain_users')
       .select('team_id, teams!inner(id, name, is_active)')
       .ilike('email', normalizedEmail)
@@ -153,7 +160,7 @@ export async function handleGetCaptains(
       status: 200,
       body: {
         captains,
-        provisioningEnabled: Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim()),
+        provisioningEnabled: isServiceRoleConfigured(),
       },
     };
   } catch (err: any) {
@@ -186,8 +193,7 @@ export async function handleProvisionCaptain(
     };
   }
 
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
-  if (!serviceRoleKey) {
+  if (!isServiceRoleConfigured()) {
     return {
       status: 503,
       body: {
@@ -197,11 +203,12 @@ export async function handleProvisionCaptain(
     };
   }
 
+  const adminClient = getServiceRoleSupabase();
   const { teamId, email, password } = parsed.data;
   const normalizedEmail = email.toLowerCase();
 
   try {
-    const { data: team, error: teamErr } = await serverSupabase
+    const { data: team, error: teamErr } = await adminClient
       .from('teams')
       .select('id, name, captain_name')
       .eq('id', teamId)
@@ -211,7 +218,7 @@ export async function handleProvisionCaptain(
       return { status: 404, body: { error: 'Team not found.' } };
     }
 
-    const { data: existingCap } = await serverSupabase
+    const { data: existingCap } = await adminClient
       .from('app_captain_users')
       .select('user_id, email')
       .eq('team_id', teamId)
@@ -265,7 +272,7 @@ export async function handleProvisionCaptain(
         };
       }
 
-      const { data: reassigned, error: reassignErr } = await serverSupabase.auth.admin.updateUserById(
+      const { data: reassigned, error: reassignErr } = await adminClient.auth.admin.updateUserById(
         existingUserId,
         captainAuthPayload
       );
@@ -284,7 +291,7 @@ export async function handleProvisionCaptain(
     let userId: string;
 
     if (existingCap?.user_id) {
-      const { data: updated, error: updateErr } = await serverSupabase.auth.admin.updateUserById(
+      const { data: updated, error: updateErr } = await adminClient.auth.admin.updateUserById(
         existingCap.user_id,
         captainAuthPayload
       );
@@ -309,7 +316,7 @@ export async function handleProvisionCaptain(
         userId = updated.user.id;
       }
     } else {
-      const { data: created, error: createErr } = await serverSupabase.auth.admin.createUser(
+      const { data: created, error: createErr } = await adminClient.auth.admin.createUser(
         captainAuthPayload
       );
 
@@ -344,19 +351,19 @@ export async function handleProvisionCaptain(
 
     // Clear stale bindings from previous/inactive sessions so unique constraints
     // on `user_id` (PK) and `email` (UNIQUE) never block rebinding to the new team.
-    await serverSupabase
+    await adminClient
       .from('app_captain_users')
       .delete()
       .eq('user_id', userId)
       .neq('team_id', team.id);
 
-    await serverSupabase
+    await adminClient
       .from('app_captain_users')
       .delete()
       .ilike('email', normalizedEmail)
       .neq('team_id', team.id);
 
-    const { error: upsertErr } = await serverSupabase
+    const { error: upsertErr } = await adminClient
       .from('app_captain_users')
       .upsert(
         {
