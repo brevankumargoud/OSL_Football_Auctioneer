@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
+import { anonServerSupabase, getAuthenticatedServerSupabase } from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -112,7 +112,7 @@ export async function handleGetPlayers(
 
   try {
     const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-    const readClient = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+    const readClient = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
 
     const poolBasePrices: Record<string, number> = {
       'Pool A': 8000,
@@ -188,19 +188,19 @@ export async function handleGetPlayers(
             .eq('session_id', sessionId)
         : Promise.resolve({ data: null, error: null }),
       sessionId
-        ? serverSupabase
+        ? anonServerSupabase
             .from('players')
             .select('*')
             .eq('session_id', sessionId)
             .order('created_at', { ascending: true })
             .order('name', { ascending: true })
-        : serverSupabase
+        : anonServerSupabase
             .from('players')
             .select('*')
             .order('created_at', { ascending: true })
             .order('name', { ascending: true }),
       sessionId
-        ? serverSupabase
+        ? anonServerSupabase
             .from('auction_lots')
             .select(`
               id,
@@ -218,7 +218,7 @@ export async function handleGetPlayers(
             .order('lot_number', { ascending: false })
         : Promise.resolve({ data: null, error: null }),
       sessionId
-        ? serverSupabase
+        ? anonServerSupabase
             .from('team_squad_members')
             .select('player_id, team_id, acquisition_type, cost, team:teams(name)')
             .eq('session_id', sessionId)
@@ -265,7 +265,7 @@ export async function handleGetPlayers(
       ).filter((id) => !presentIds.has(id));
 
       if (missingIds.length > 0) {
-        const { data: extraPlayers } = await serverSupabase
+        const { data: extraPlayers } = await anonServerSupabase
           .from('players')
           .select('*')
           .in('id', missingIds);

@@ -1,4 +1,4 @@
-import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
+import { anonServerSupabase, getAuthenticatedServerSupabase } from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
 import { recordDbTiming } from '../timing.ts';
 
@@ -88,7 +88,7 @@ export async function handleDrawNextPlayer(
   }
 
   const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
 
   try {
     // 3. Execute Authoritative PostgreSQL Draw Function directly (eliminates redundant pre-flight session/lot SELECTs)
@@ -254,7 +254,7 @@ export async function handleGetActiveLot(
   }
 
   try {
-    const { data: activeLots, error } = await serverSupabase
+    const { data: activeLots, error } = await anonServerSupabase
       .from('auction_lots')
       .select(`
         id,
@@ -325,7 +325,7 @@ export async function handleGetLotHistory(
 
   try {
     const [lotsRes, squadsRes] = await Promise.all([
-      serverSupabase
+      anonServerSupabase
         .from('auction_lots')
         .select(`
           id,
@@ -366,7 +366,7 @@ export async function handleGetLotHistory(
         .in('outcome', ['sold', 'unsold'])
         .order('settled_at', { ascending: false })
         .order('lot_number', { ascending: false }),
-      serverSupabase
+      anonServerSupabase
         .from('team_squad_members')
         .select('player_id')
         .eq('session_id', sessionId),
@@ -516,7 +516,7 @@ export async function handleMarkLotSold(
   }
 
   const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
 
   try {
     // 3. Execute Authoritative PostgreSQL Settlement Function directly
@@ -602,7 +602,7 @@ export async function handleMarkLotUnsold(
   }
 
   const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
 
   try {
     // 3. Execute Authoritative PostgreSQL Unsold Function directly
@@ -698,7 +698,7 @@ export async function handleRecordBid(
   }
 
   const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
 
   try {
     const { data: bidResult, error: bidErr } = await timedDb(() =>
@@ -783,7 +783,7 @@ export async function handleUndoLastBid(
   }
 
   const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
 
   try {
     const { data: undoResult, error: undoErr } = await timedDb(() =>

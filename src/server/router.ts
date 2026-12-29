@@ -55,6 +55,7 @@ import {
 import { handleGetBootstrap } from './routes/bootstrapRoutes.ts';
 import {
   runWithRequestTiming,
+  getRequestTimings,
   buildServerTimingHeader,
   type RequestTimings,
 } from './timing.ts';
@@ -145,12 +146,28 @@ function sendResponse(
   reqMeta?: { method: string; pathname: string }
 ) {
   let normalizedData = data;
-  if (statusCode >= 400 && data && typeof data === 'object' && typeof data.error === 'string') {
-    const rawMsg = data.error;
-    const friendlyMsg = sanitizeUserFacingError(rawMsg);
-    if (friendlyMsg !== rawMsg) {
-      console.warn(`[OSL API Sanitized Error ${statusCode}]`, rawMsg);
-      normalizedData = { ...data, error: friendlyMsg };
+  if (statusCode >= 400 && data && typeof data === 'object') {
+    let updated = false;
+    const nextData: Record<string, any> = { ...data };
+
+    if (typeof data.error === 'string') {
+      const rawMsg = data.error;
+      const friendlyMsg = sanitizeUserFacingError(rawMsg);
+      if (friendlyMsg !== rawMsg) {
+        console.warn(`[OSL API Sanitized Error ${statusCode}]`, rawMsg);
+        nextData.error = friendlyMsg;
+        updated = true;
+      }
+    }
+
+    if (statusCode >= 500 && typeof data.message === 'string') {
+      console.warn(`[OSL API Sanitized 5xx Message ${statusCode}]`, data.message);
+      nextData.message = 'An unexpected server error occurred.';
+      updated = true;
+    }
+
+    if (updated) {
+      normalizedData = nextData;
     }
   }
 
@@ -194,7 +211,7 @@ export async function handleApiRequest(
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<void> {
-  const { promise, timings } = runWithRequestTiming(async () => {
+  const { promise } = runWithRequestTiming(async () => {
     const host = req.headers.host || 'localhost';
     const reqUrl = new URL(req.url || '/', `http://${host}`);
     const pathname = reqUrl.pathname.replace(/\/+$/, '') || '/';
@@ -202,7 +219,7 @@ export async function handleApiRequest(
     const authHeader = req.headers.authorization;
     const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
     const reply = (statusCode: number, data: any) =>
-      sendResponse(res, statusCode, data, origin, {}, timings, { method, pathname });
+      sendResponse(res, statusCode, data, origin, {}, getRequestTimings(), { method, pathname });
 
     // Log API request for debugging and tracing
     console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
@@ -678,7 +695,7 @@ export async function handleApiRequest(
     console.error(`[API Router Error] Unhandled exception on ${method} ${pathname}:`, err);
     reply(500, {
       error: 'Internal Server Error',
-      message: err.message || 'An unexpected server error occurred.',
+      message: 'An unexpected server error occurred.',
     });
   }
   });

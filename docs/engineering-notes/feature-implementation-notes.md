@@ -108,3 +108,23 @@
 - **Root cause:** `public.osl_record_bid` in Migration `021` checked `p_amount < (v_lot.current_bid + v_pool_config.min_bid_increment)` (rejecting bids below `current_bid + ₹500`). Frontend validation already allowed `> current_bid`.
 - **Fix:** Prepared `database/migrations/025_allow_one_rupee_manual_bid_increment.sql` changing the check to `p_amount < (v_lot.current_bid + 1.00)` while preserving `FOR UPDATE` locking, exact Pool A allocation, phase-aware combined reserve check, and quick-bid `+₹500` / `+₹1,000` buttons.
 - **UI:** Updated `LiveAuctionRoom.tsx` validation message to state the exact minimum valid bid (`currentBid + 1`).
+
+
+---
+
+# Public Release Preparation Implementation Notes (2026-12-29)
+
+- **Branch:** `dev` (`5c63f89f622b5b41f4a590b903c9df2609b44675`), approved by user prior to pushing and opening a PR to `origin/main`.
+- **Supabase Client Separation (`OSL-05`):**
+  - Removed the overloaded `getServerSupabase()` / `serverSupabase` singleton that silently used `SUPABASE_SERVICE_ROLE_KEY`.
+  - Added `getAnonServerSupabase()` / `anonServerSupabase` (strictly anon/publishable key, never service role), `getServiceRoleSupabase()` (strictly `SUPABASE_SERVICE_ROLE_KEY`, throws if missing or placeholder), `isServiceRoleConfigured()`, and `resetServerSupabaseClients()`.
+  - Updated `src/server/auth.ts` (`auth.getUser`) and all public read routes (`lotRoutes.ts`, `playerRoutes.ts`, `poolRoutes.ts`, `sessionRoutes.ts`, `teamRoutes.ts`) to use `anonServerSupabase`.
+  - Reserved `getServiceRoleSupabase()` strictly for `src/server/routes/captainRoutes.ts` (Auth Admin API + restricted `app_captain_users`/`app_admin_users` checks) and `src/server/routes/sessionRoutes.ts` (`handleResetEntireAuctionData` Storage cleanup, with authenticated admin client fallback).
+  - Updated `getAuthenticatedServerSupabase()` to fall back strictly to `getAnonServerSupabase()` when no token is provided.
+- **Error Sanitization (`OSL-04`):**
+  - Updated `src/server/router.ts` global `catch` block to return `{ error: 'Internal Server Error', message: 'An unexpected server error occurred.' }` while retaining full server-side `console.error` logging.
+  - Updated `sendResponse()` to sanitize `data.message` on `statusCode >= 500`.
+  - **Bug discovered & fixed during `OSL-04` verification:** `reply()` in `handleApiRequest` referenced `timings` from `const { promise, timings } = runWithRequestTiming(...)` before initialization (Temporal Dead Zone), causing synchronous responses (such as `404 Not Found` and `GET /api/health`) to throw `ReferenceError: Cannot access 'timings' before initialization`. Replaced with the existing `getRequestTimings()` helper from `src/server/timing.ts`.
+- **HTTP Security Headers (`OSL-03`):**
+  - Configured `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Strict-Transport-Security: max-age=63072000; includeSubDomains`, and a compatible `Content-Security-Policy` on `/(.*)` in `vercel.json`, preserving `/api/(.*)` `Cache-Control: no-store, max-age=0`.
+  - Note: `'unsafe-inline'` is retained in `style-src` for Tailwind/inline styles in `index.html`; `script-src 'self'` has no `'unsafe-inline'`.

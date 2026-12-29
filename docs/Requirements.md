@@ -100,3 +100,18 @@
 - **Workstream B (Setup vs Active Session Isolation):** Edits to team names, logos, captains, players, pool prices, purse, and squad rules in `/setup` must never mutate active or completed sessions (`/live` and `/teams`).
 - **Workstream C (Atomic Start Auction Boundary):** `Start Auction` (`osl_create_and_start_session`) validates upcoming config and atomically snapshots teams, players, pool prices, purse, and squad composition into a new session.
 - **Additional UX:** Display the current highest bidder's `TeamLogo` immediately beside `Bidding Team:` in the Current Highest Bid card on `/live`, sourced strictly from the active session's `state.teams`.
+
+
+---
+
+# Requirements — Public Release Preparation (2026-12-29)
+
+Scope limited strictly to the approved public-release remediation items:
+
+- **OSL-01 (MIT License):** Add root `LICENSE` with standard MIT wording for `Copyright (c) 2026 Revan Kumar Goud Bommagoni`, and clarify in `README.md` that institutional branding (`public/fc-rgukt-ongole-logo.png`, `public/favicon.png`) and third-party seed images remain subject to their respective ownership and licensing terms.
+- **OSL-02 (`.env.example`):** Document all verified frontend, backend, and optional environment variables with safe placeholders and explicit server-only secret warnings. Do not modify local `.env`.
+- **OSL-03 (HTTP Security Headers):** Configure `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Strict-Transport-Security`, and a compatible `Content-Security-Policy` in `vercel.json` while preserving `/api/*` `Cache-Control`, Supabase connectivity, Google Fonts, and Material Symbols.
+- **OSL-04 (Internal Error Sanitization):** Prevent raw `err.message` exposure in `src/server/router.ts` HTTP `500` catch-all responses while preserving safe server-side logging, intentional application errors, and response shapes. Add targeted regression tests.
+- **OSL-05 (Supabase Client Separation):** Split `src/server/db.ts` into `getAnonServerSupabase()` (for unauthenticated/public reads and `auth.getUser(token)`) and `getServiceRoleSupabase()` (strictly for Auth Admin API / restricted tables / Storage cleanup). Do not weaken RLS or modify migrations.
+- **Root `SECURITY.md`:** Add a concise public-facing vulnerability disclosure policy without inventing unverified contact addresses or SLA timelines.
+- **README `Adaptability & Potential Use Cases`:** Add a concise, honest section noting that OSL Auctioneer is built for OSL and may be adapted with modifications and testing for other auction workflows.

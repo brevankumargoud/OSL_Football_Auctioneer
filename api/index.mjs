@@ -56,38 +56,70 @@ import { z } from "zod";
 // src/server/db.ts
 import { createClient } from "@supabase/supabase-js";
 import { createHash } from "node:crypto";
-function getRequiredEnvConfig() {
+function getSupabaseUrl() {
   const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || "").trim().replace(/\/+$/, "");
-  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.PUBLISHABLE_KEY || "").trim();
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
   if (!url || url.includes("your-project")) {
     throw new Error(
       "[ServerDB] Missing required server environment variable: SUPABASE_URL (or VITE_SUPABASE_URL)."
     );
   }
+  return url;
+}
+function getAnonEnvConfig() {
+  const url = getSupabaseUrl();
+  const anonKey = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.PUBLISHABLE_KEY || "").trim();
   if (!anonKey || anonKey.includes("your-anon-key")) {
     throw new Error(
       "[ServerDB] Missing required server environment variable: SUPABASE_ANON_KEY (or VITE_SUPABASE_ANON_KEY)."
     );
   }
-  return { url, anonKey, serviceRoleKey };
+  return { url, anonKey };
 }
-var cachedServerSupabase = null;
-function getServerSupabase() {
-  if (!cachedServerSupabase) {
-    const { url, anonKey, serviceRoleKey } = getRequiredEnvConfig();
-    cachedServerSupabase = createClient(url, serviceRoleKey || anonKey, {
+function getServiceRoleEnvConfig() {
+  const url = getSupabaseUrl();
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  if (!serviceRoleKey || serviceRoleKey.includes("your-server-only-service-role-key")) {
+    throw new Error(
+      "[ServerDB] Missing required server environment variable: SUPABASE_SERVICE_ROLE_KEY."
+    );
+  }
+  return { url, serviceRoleKey };
+}
+function isServiceRoleConfigured() {
+  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
+  return Boolean(
+    serviceRoleKey && !serviceRoleKey.includes("your-server-only-service-role-key")
+  );
+}
+var cachedAnonSupabase = null;
+var cachedServiceRoleSupabase = null;
+function getAnonServerSupabase() {
+  if (!cachedAnonSupabase) {
+    const { url, anonKey } = getAnonEnvConfig();
+    cachedAnonSupabase = createClient(url, anonKey, {
       auth: {
         persistSession: false,
         autoRefreshToken: false
       }
     });
   }
-  return cachedServerSupabase;
+  return cachedAnonSupabase;
 }
-var serverSupabase = new Proxy({}, {
+function getServiceRoleSupabase() {
+  if (!cachedServiceRoleSupabase) {
+    const { url, serviceRoleKey } = getServiceRoleEnvConfig();
+    cachedServiceRoleSupabase = createClient(url, serviceRoleKey, {
+      auth: {
+        persistSession: false,
+        autoRefreshToken: false
+      }
+    });
+  }
+  return cachedServiceRoleSupabase;
+}
+var anonServerSupabase = new Proxy({}, {
   get(_target, prop, receiver) {
-    const client = getServerSupabase();
+    const client = getAnonServerSupabase();
     const value = Reflect.get(client, prop, receiver);
     return typeof value === "function" ? value.bind(client) : value;
   }
@@ -112,7 +144,7 @@ function pruneAuthClientCache(now) {
 }
 function getAuthenticatedServerSupabase(userAccessToken) {
   if (!userAccessToken) {
-    return getServerSupabase();
+    return getAnonServerSupabase();
   }
   const now = Date.now();
   const key = hashToken(userAccessToken);
@@ -121,7 +153,7 @@ function getAuthenticatedServerSupabase(userAccessToken) {
     return existing.client;
   }
   pruneAuthClientCache(now);
-  const { url, anonKey } = getRequiredEnvConfig();
+  const { url, anonKey } = getAnonEnvConfig();
   const client = createClient(url, anonKey, {
     auth: {
       persistSession: false,
@@ -154,6 +186,9 @@ function runWithRequestTiming(fn) {
   };
   const promise = timingStorage.run(timings, fn);
   return { promise, timings };
+}
+function getRequestTimings() {
+  return timingStorage.getStore();
 }
 function recordAuthTiming(durationMs, cacheHit = false) {
   const store = timingStorage.getStore();
@@ -249,7 +284,7 @@ async function verifyUserAuth(authHeader) {
     const {
       data: { user },
       error: userErr
-    } = await serverSupabase.auth.getUser(token);
+    } = await anonServerSupabase.auth.getUser(token);
     if (userErr || !user) {
       recordAuthTiming(performance.now() - t0, false);
       return {
@@ -454,7 +489,7 @@ var updateInitialPurseSchema = z.object({
 });
 async function handleGetActiveSession() {
   try {
-    const { data: liveSessions, error: liveErr } = await serverSupabase.from("auction_sessions").select("*").in("status", ["live", "paused"]).order("updated_at", { ascending: false }).limit(1);
+    const { data: liveSessions, error: liveErr } = await anonServerSupabase.from("auction_sessions").select("*").in("status", ["live", "paused"]).order("updated_at", { ascending: false }).limit(1);
     if (liveErr) {
       console.error("[SessionRoutes] Error querying live auction sessions:", liveErr);
       return {
@@ -468,7 +503,7 @@ async function handleGetActiveSession() {
         body: { session: liveSessions[0] }
       };
     }
-    const { data: upcomingSessions, error: upcomingErr } = await serverSupabase.from("auction_sessions").select("*").in("status", ["draft", "setup"]).order("updated_at", { ascending: false }).limit(1);
+    const { data: upcomingSessions, error: upcomingErr } = await anonServerSupabase.from("auction_sessions").select("*").in("status", ["draft", "setup"]).order("updated_at", { ascending: false }).limit(1);
     if (upcomingErr) {
       console.error("[SessionRoutes] Error querying upcoming auction sessions:", upcomingErr);
       return {
@@ -482,7 +517,7 @@ async function handleGetActiveSession() {
         body: { session: upcomingSessions[0] }
       };
     }
-    const { data: fallbackSessions, error: fallbackErr } = await serverSupabase.from("auction_sessions").select("*").order("created_at", { ascending: false }).limit(1);
+    const { data: fallbackSessions, error: fallbackErr } = await anonServerSupabase.from("auction_sessions").select("*").order("created_at", { ascending: false }).limit(1);
     if (fallbackErr) {
       console.error("[SessionRoutes] Error querying fallback auction session:", fallbackErr);
       return {
@@ -600,7 +635,7 @@ async function handleTransitionStage(sessionId, rawBody, authHeader) {
 }
 async function handleGetSetupSettings() {
   try {
-    const { data, error } = await serverSupabase.from("auction_setup_settings").select("*").eq("id", "default").single();
+    const { data, error } = await anonServerSupabase.from("auction_setup_settings").select("*").eq("id", "default").single();
     if (error) {
       return {
         status: 500,
@@ -754,7 +789,7 @@ async function handleResetEntireAuctionData(authHeader) {
     }
     const freshSessionId = data?.fresh_session_id || null;
     const dbPhotoPaths = Array.isArray(data?.deleted_photo_paths) ? data.deleted_photo_paths.filter((p) => typeof p === "string" && p.trim().length > 0) : [];
-    const storageClient = serverSupabase.storage.from("player-photos");
+    const storageClient = (isServiceRoleConfigured() ? getServiceRoleSupabase() : client).storage.from("player-photos");
     const allPaths = new Set(dbPhotoPaths);
     const storageErrors = [];
     const collectFolderFiles = async (prefix) => {
@@ -961,7 +996,7 @@ async function handleGetTeamPurseBalances(sessionId) {
     };
   }
   try {
-    const { data: balances, error } = await serverSupabase.from("team_purse_balances").select("*").eq("session_id", sessionId).order("team_name", { ascending: true });
+    const { data: balances, error } = await anonServerSupabase.from("team_purse_balances").select("*").eq("session_id", sessionId).order("team_name", { ascending: true });
     if (error) {
       console.error("[TeamRoutes] Error querying team_purse_balances:", error);
       return {
@@ -995,7 +1030,7 @@ async function handleGetSquadMembers(sessionId, teamId) {
     };
   }
   try {
-    let query = serverSupabase.from("team_squad_members").select(`
+    let query = anonServerSupabase.from("team_squad_members").select(`
         id,
         session_id,
         team_id,
@@ -1057,7 +1092,7 @@ async function handleGetSquadMembers(sessionId, teamId) {
     }
     const snapshotMap = /* @__PURE__ */ new Map();
     try {
-      const { data: snapshots } = await serverSupabase.from("session_teams").select("team_id, team_name, short_code, logo_path").eq("session_id", sessionId);
+      const { data: snapshots } = await anonServerSupabase.from("session_teams").select("team_id, team_name, short_code, logo_path").eq("session_id", sessionId);
       if (Array.isArray(snapshots)) {
         for (const s of snapshots) {
           if (s?.team_id && s?.team_name) {
@@ -1113,7 +1148,7 @@ async function handleGetSquadMembers(sessionId, teamId) {
 }
 async function handleGetTeams(includeInactive = false) {
   try {
-    let query = serverSupabase.from("teams").select("*").order("name", { ascending: true });
+    let query = anonServerSupabase.from("teams").select("*").order("name", { ascending: true });
     if (!includeInactive) {
       query = query.eq("is_active", true);
     }
@@ -1697,13 +1732,14 @@ function isDuplicateEmailError(err) {
   return code === "email_exists" || err.status === 422 || msg.includes("already been registered") || msg.includes("already exists") || msg.includes("duplicate key");
 }
 async function findAuthUserIdByEmail(normalizedEmail) {
-  const { data: capRow } = await serverSupabase.from("app_captain_users").select("user_id").ilike("email", normalizedEmail).maybeSingle();
+  const adminClient = getServiceRoleSupabase();
+  const { data: capRow } = await adminClient.from("app_captain_users").select("user_id").ilike("email", normalizedEmail).maybeSingle();
   if (capRow?.user_id) {
     return capRow.user_id;
   }
   const perPage = 200;
   for (let page = 1; page <= 25; page++) {
-    const { data, error } = await serverSupabase.auth.admin.listUsers({ page, perPage });
+    const { data, error } = await adminClient.auth.admin.listUsers({ page, perPage });
     if (error || !data?.users?.length) {
       return null;
     }
@@ -1720,13 +1756,15 @@ async function findAuthUserIdByEmail(normalizedEmail) {
   return null;
 }
 async function checkAdminUserConflict(userId) {
-  const { data: adminConflict } = await serverSupabase.from("app_admin_users").select("user_id").eq("user_id", userId).maybeSingle();
+  const adminClient = getServiceRoleSupabase();
+  const { data: adminConflict } = await adminClient.from("app_admin_users").select("user_id").eq("user_id", userId).maybeSingle();
   return Boolean(adminConflict);
 }
 async function findActiveTeamConflict(userId, normalizedEmail, targetTeamId) {
+  const adminClient = getServiceRoleSupabase();
   const [{ data: byUser }, { data: byEmail }] = await Promise.all([
-    serverSupabase.from("app_captain_users").select("team_id, teams!inner(id, name, is_active)").eq("user_id", userId).neq("team_id", targetTeamId).maybeSingle(),
-    serverSupabase.from("app_captain_users").select("team_id, teams!inner(id, name, is_active)").ilike("email", normalizedEmail).neq("team_id", targetTeamId).maybeSingle()
+    adminClient.from("app_captain_users").select("team_id, teams!inner(id, name, is_active)").eq("user_id", userId).neq("team_id", targetTeamId).maybeSingle(),
+    adminClient.from("app_captain_users").select("team_id, teams!inner(id, name, is_active)").ilike("email", normalizedEmail).neq("team_id", targetTeamId).maybeSingle()
   ]);
   for (const row of [byUser, byEmail]) {
     const teamRel = Array.isArray(row?.teams) ? row.teams[0] : row?.teams;
@@ -1781,7 +1819,7 @@ async function handleGetCaptains(authHeader) {
       status: 200,
       body: {
         captains,
-        provisioningEnabled: Boolean((process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim())
+        provisioningEnabled: isServiceRoleConfigured()
       }
     };
   } catch (err) {
@@ -1803,8 +1841,7 @@ async function handleProvisionCaptain(rawBody, authHeader) {
       body: { error: parsed.error.issues[0]?.message || "Validation Error" }
     };
   }
-  const serviceRoleKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || "").trim();
-  if (!serviceRoleKey) {
+  if (!isServiceRoleConfigured()) {
     return {
       status: 503,
       body: {
@@ -1812,14 +1849,15 @@ async function handleProvisionCaptain(rawBody, authHeader) {
       }
     };
   }
+  const adminClient = getServiceRoleSupabase();
   const { teamId, email, password } = parsed.data;
   const normalizedEmail = email.toLowerCase();
   try {
-    const { data: team, error: teamErr } = await serverSupabase.from("teams").select("id, name, captain_name").eq("id", teamId).single();
+    const { data: team, error: teamErr } = await adminClient.from("teams").select("id, name, captain_name").eq("id", teamId).single();
     if (teamErr || !team) {
       return { status: 404, body: { error: "Team not found." } };
     }
-    const { data: existingCap } = await serverSupabase.from("app_captain_users").select("user_id, email").eq("team_id", teamId).maybeSingle();
+    const { data: existingCap } = await adminClient.from("app_captain_users").select("user_id, email").eq("team_id", teamId).maybeSingle();
     const captainAuthPayload = {
       email: normalizedEmail,
       password,
@@ -1858,7 +1896,7 @@ async function handleProvisionCaptain(rawBody, authHeader) {
           }
         };
       }
-      const { data: reassigned, error: reassignErr } = await serverSupabase.auth.admin.updateUserById(
+      const { data: reassigned, error: reassignErr } = await adminClient.auth.admin.updateUserById(
         existingUserId,
         captainAuthPayload
       );
@@ -1874,7 +1912,7 @@ async function handleProvisionCaptain(rawBody, authHeader) {
     };
     let userId;
     if (existingCap?.user_id) {
-      const { data: updated, error: updateErr } = await serverSupabase.auth.admin.updateUserById(
+      const { data: updated, error: updateErr } = await adminClient.auth.admin.updateUserById(
         existingCap.user_id,
         captainAuthPayload
       );
@@ -1898,7 +1936,7 @@ async function handleProvisionCaptain(rawBody, authHeader) {
         userId = updated.user.id;
       }
     } else {
-      const { data: created, error: createErr } = await serverSupabase.auth.admin.createUser(
+      const { data: created, error: createErr } = await adminClient.auth.admin.createUser(
         captainAuthPayload
       );
       if (createErr || !created?.user) {
@@ -1927,9 +1965,9 @@ async function handleProvisionCaptain(rawBody, authHeader) {
         body: { error: "Cannot assign an administrator account as a team captain." }
       };
     }
-    await serverSupabase.from("app_captain_users").delete().eq("user_id", userId).neq("team_id", team.id);
-    await serverSupabase.from("app_captain_users").delete().ilike("email", normalizedEmail).neq("team_id", team.id);
-    const { error: upsertErr } = await serverSupabase.from("app_captain_users").upsert(
+    await adminClient.from("app_captain_users").delete().eq("user_id", userId).neq("team_id", team.id);
+    await adminClient.from("app_captain_users").delete().ilike("email", normalizedEmail).neq("team_id", team.id);
+    const { error: upsertErr } = await adminClient.from("app_captain_users").upsert(
       {
         user_id: userId,
         team_id: team.id,
@@ -2029,7 +2067,7 @@ async function handleDrawNextPlayer(sessionId, authHeader) {
     };
   }
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
   try {
     let { data: drawResult, error: drawErr } = await timedDb(
       () => client.rpc("osl_draw_next_player", {
@@ -2163,7 +2201,7 @@ async function handleGetActiveLot(sessionId) {
     };
   }
   try {
-    const { data: activeLots, error } = await serverSupabase.from("auction_lots").select(`
+    const { data: activeLots, error } = await anonServerSupabase.from("auction_lots").select(`
         id,
         session_id,
         lot_number,
@@ -2217,7 +2255,7 @@ async function handleGetLotHistory(sessionId) {
   }
   try {
     const [lotsRes, squadsRes] = await Promise.all([
-      serverSupabase.from("auction_lots").select(`
+      anonServerSupabase.from("auction_lots").select(`
           id,
           session_id,
           player_id,
@@ -2252,7 +2290,7 @@ async function handleGetLotHistory(sessionId) {
             team:teams (name)
           )
         `).eq("session_id", sessionId).in("outcome", ["sold", "unsold"]).order("settled_at", { ascending: false }).order("lot_number", { ascending: false }),
-      serverSupabase.from("team_squad_members").select("player_id").eq("session_id", sessionId)
+      anonServerSupabase.from("team_squad_members").select("player_id").eq("session_id", sessionId)
     ]);
     if (lotsRes.error) {
       return {
@@ -2350,7 +2388,7 @@ async function handleMarkLotSold(lotId, body, authHeader) {
     };
   }
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
   try {
     const { data: soldResult, error: soldErr } = await timedDb(
       () => client.rpc("osl_mark_lot_sold", {
@@ -2411,7 +2449,7 @@ async function handleMarkLotUnsold(lotId, authHeader) {
     };
   }
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
   try {
     const { data: unsoldResult, error: unsoldErr } = await timedDb(
       () => client.rpc("osl_mark_lot_unsold", {
@@ -2483,7 +2521,7 @@ async function handleRecordBid(lotId, body, authHeader) {
     };
   }
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
   try {
     const { data: bidResult, error: bidErr } = await timedDb(
       () => client.rpc("osl_record_bid", {
@@ -2550,7 +2588,7 @@ async function handleUndoLastBid(lotId, authHeader) {
     };
   }
   const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
-  const client = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+  const client = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
   try {
     const { data: undoResult, error: undoErr } = await timedDb(
       () => client.rpc("osl_undo_last_bid", {
@@ -2662,7 +2700,7 @@ async function handleGetPlayers(sessionId, scope, authHeader) {
   }
   try {
     const token = authHeader?.replace(/^Bearer\s+/i, "").trim();
-    const readClient = token ? getAuthenticatedServerSupabase(token) : serverSupabase;
+    const readClient = token ? getAuthenticatedServerSupabase(token) : anonServerSupabase;
     const poolBasePrices = {
       "Pool A": 8e3,
       "Pool B": 4e3
@@ -2713,8 +2751,8 @@ async function handleGetPlayers(sessionId, scope, authHeader) {
     }
     const [configsRes, playersRes, lotsRes, squadsRes] = await Promise.all([
       sessionId ? readClient.from("pool_configurations").select("pool_name, base_price").eq("session_id", sessionId) : Promise.resolve({ data: null, error: null }),
-      sessionId ? serverSupabase.from("players").select("*").eq("session_id", sessionId).order("created_at", { ascending: true }).order("name", { ascending: true }) : serverSupabase.from("players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true }),
-      sessionId ? serverSupabase.from("auction_lots").select(`
+      sessionId ? anonServerSupabase.from("players").select("*").eq("session_id", sessionId).order("created_at", { ascending: true }).order("name", { ascending: true }) : anonServerSupabase.from("players").select("*").order("created_at", { ascending: true }).order("name", { ascending: true }),
+      sessionId ? anonServerSupabase.from("auction_lots").select(`
               id,
               player_id,
               lot_number,
@@ -2726,7 +2764,7 @@ async function handleGetPlayers(sessionId, scope, authHeader) {
               settled_at,
               winning_team:teams!auction_lots_winning_team_id_fkey (name)
             `).eq("session_id", sessionId).order("lot_number", { ascending: false }) : Promise.resolve({ data: null, error: null }),
-      sessionId ? serverSupabase.from("team_squad_members").select("player_id, team_id, acquisition_type, cost, team:teams(name)").eq("session_id", sessionId) : Promise.resolve({ data: null, error: null })
+      sessionId ? anonServerSupabase.from("team_squad_members").select("player_id, team_id, acquisition_type, cost, team:teams(name)").eq("session_id", sessionId) : Promise.resolve({ data: null, error: null })
     ]);
     if (!configsRes.error) {
       applyPoolConfigs(configsRes.data);
@@ -2761,7 +2799,7 @@ async function handleGetPlayers(sessionId, scope, authHeader) {
         /* @__PURE__ */ new Set([...squadByPlayerId.keys(), ...lotByPlayerId.keys()])
       ).filter((id) => !presentIds.has(id));
       if (missingIds.length > 0) {
-        const { data: extraPlayers } = await serverSupabase.from("players").select("*").in("id", missingIds);
+        const { data: extraPlayers } = await anonServerSupabase.from("players").select("*").in("id", missingIds);
         if (Array.isArray(extraPlayers) && extraPlayers.length > 0) {
           sessionScopedPlayers = [...sessionScopedPlayers, ...extraPlayers];
         }
@@ -3043,7 +3081,7 @@ async function handleGetPoolConfigurations(sessionId) {
     };
   }
   try {
-    const { data, error } = await serverSupabase.from("pool_configurations").select("*").eq("session_id", sessionId).order("pool_name", { ascending: true });
+    const { data, error } = await anonServerSupabase.from("pool_configurations").select("*").eq("session_id", sessionId).order("pool_name", { ascending: true });
     if (error) {
       return {
         status: 500,
@@ -3342,12 +3380,25 @@ function buildCorsHeaders(origin) {
 }
 function sendResponse(res, statusCode, data, origin, headers = {}, timings, reqMeta) {
   let normalizedData = data;
-  if (statusCode >= 400 && data && typeof data === "object" && typeof data.error === "string") {
-    const rawMsg = data.error;
-    const friendlyMsg = sanitizeUserFacingError(rawMsg);
-    if (friendlyMsg !== rawMsg) {
-      console.warn(`[OSL API Sanitized Error ${statusCode}]`, rawMsg);
-      normalizedData = { ...data, error: friendlyMsg };
+  if (statusCode >= 400 && data && typeof data === "object") {
+    let updated = false;
+    const nextData = { ...data };
+    if (typeof data.error === "string") {
+      const rawMsg = data.error;
+      const friendlyMsg = sanitizeUserFacingError(rawMsg);
+      if (friendlyMsg !== rawMsg) {
+        console.warn(`[OSL API Sanitized Error ${statusCode}]`, rawMsg);
+        nextData.error = friendlyMsg;
+        updated = true;
+      }
+    }
+    if (statusCode >= 500 && typeof data.message === "string") {
+      console.warn(`[OSL API Sanitized 5xx Message ${statusCode}]`, data.message);
+      nextData.message = "An unexpected server error occurred.";
+      updated = true;
+    }
+    if (updated) {
+      normalizedData = nextData;
     }
   }
   const payload = JSON.stringify(normalizedData);
@@ -3382,14 +3433,14 @@ function sendResponse(res, statusCode, data, origin, headers = {}, timings, reqM
   res.end(payload);
 }
 async function handleApiRequest(req, res) {
-  const { promise, timings } = runWithRequestTiming(async () => {
+  const { promise } = runWithRequestTiming(async () => {
     const host = req.headers.host || "localhost";
     const reqUrl = new URL(req.url || "/", `http://${host}`);
     const pathname = reqUrl.pathname.replace(/\/+$/, "") || "/";
     const method = (req.method || "GET").toUpperCase();
     const authHeader = req.headers.authorization;
     const origin = typeof req.headers.origin === "string" ? req.headers.origin : void 0;
-    const reply = (statusCode, data) => sendResponse(res, statusCode, data, origin, {}, timings, { method, pathname });
+    const reply = (statusCode, data) => sendResponse(res, statusCode, data, origin, {}, getRequestTimings(), { method, pathname });
     console.log(`[OSL API] ${method} ${pathname}${reqUrl.search}`);
     if (method === "OPTIONS") {
       res.writeHead(204, {
@@ -3790,7 +3841,7 @@ async function handleApiRequest(req, res) {
       console.error(`[API Router Error] Unhandled exception on ${method} ${pathname}:`, err);
       reply(500, {
         error: "Internal Server Error",
-        message: err.message || "An unexpected server error occurred."
+        message: "An unexpected server error occurred."
       });
     }
   });

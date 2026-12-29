@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { serverSupabase, getAuthenticatedServerSupabase } from '../db.ts';
+import { anonServerSupabase, getAuthenticatedServerSupabase } from '../db.ts';
 import { verifyUserAuth } from '../auth.ts';
 import type {
   DbTeam,
@@ -58,7 +58,7 @@ export async function handleGetTeamPurseBalances(
   }
 
   try {
-    const { data: balances, error } = await serverSupabase
+    const { data: balances, error } = await anonServerSupabase
       .from('team_purse_balances')
       .select('*')
       .eq('session_id', sessionId)
@@ -108,7 +108,7 @@ export async function handleGetSquadMembers(
   }
 
   try {
-    let query = serverSupabase
+    let query = anonServerSupabase
       .from('team_squad_members')
       .select(`
         id,
@@ -181,7 +181,7 @@ export async function handleGetSquadMembers(
     // Gracefully falls back to joined teams columns if snapshot columns are not yet migrated.
     const snapshotMap = new Map<string, { name?: string; short_code?: string; logo_path?: string | null }>();
     try {
-      const { data: snapshots } = await serverSupabase
+      const { data: snapshots } = await anonServerSupabase
         .from('session_teams')
         .select('team_id, team_name, short_code, logo_path')
         .eq('session_id', sessionId);
@@ -253,7 +253,7 @@ export async function handleGetSquadMembers(
  */
 export async function handleGetTeams(includeInactive: boolean = false): Promise<{ status: number; body: any }> {
   try {
-    let query = serverSupabase
+    let query = anonServerSupabase
       .from('teams')
       .select('*')
       .order('name', { ascending: true });
